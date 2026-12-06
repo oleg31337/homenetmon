@@ -3,9 +3,8 @@ LABEL version="2.1"
 USER root
 WORKDIR /app
 
-# Install dependencies using Alpine's package manager (apk)
+# Install nmap and the network tools the app shells out to
 RUN apk update && \
-    apk upgrade && \
     apk add --no-cache \
         avahi-tools \
         iproute2 \
@@ -18,15 +17,17 @@ RUN apk update && \
         nmap-scripts \
         nmap-nselibs \
         bash && \
-    nmap --script-updatedb && \
-    mkdir /data
+    nmap --script-updatedb
+
+# install dependencies first so source edits do not invalidate the layer
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
 COPY . /app
-RUN npm install
-#RUN chmod +x /app/homenetmon-docker.sh
 
 ENV DATA_PATH=/data
-ENV DEBUG=true
+ENV NODE_ENV=production
 
-ENTRYPOINT ["npm"]
-CMD ["start"]
+ENTRYPOINT ["node"]
+CMD ["app.mjs"]
 HEALTHCHECK --interval=1m --timeout=3s --retries=3 CMD curl -f http://localhost:30450/api/healthcheck || exit 1

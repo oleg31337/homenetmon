@@ -1,34 +1,66 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-<title>Home network monitor</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>homenetmon</title>
 <link rel="stylesheet" type="text/css" href="/css/semantic.min.css">
+<link rel="stylesheet" type="text/css" href="/css/app.css">
 <link rel="shortcut icon" type="image/png" href="/images/appicon.png">
-<script src="scripts/jquery-3.7.1.min.js"></script>
-<script src="scripts/semantic.min.js"></script>
-<script src="scripts/tablesort.js"></script>
-<script src="scripts/homenetmon.js"></script>
-<style>
-th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  box-shadow: 0 2px 2px -1px rgba(0, 0, 0, 0.4);
-  background: rgba(80,80,80,1) !important;
-}
-th.sorted {
-  background: rgba(127,127,127,1) !important;
-}
-</style>
+<script src="/scripts/jquery-3.7.1.min.js"></script>
+<script src="/scripts/semantic.min.js"></script>
+<script src="/scripts/homenetmon.js" defer></script>
 </head>
-<body style="background-color: black" onload="appInit()">
-<div class="ui inverted top attached menu" id="MainMenu"></div>
-<div class="ui inverted bottom attached segment">
-    <div class="ui top aligned dimmer" id="TableDimmer"><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p>
-        <div class="ui inline text loader">Loading</div>
+<body>
+
+<header class="topbar">
+    <div class="brand"><img src="/images/appicon.png" alt=""><span>homenetmon</span></div>
+    <div class="netinfo" id="netInfo" title="Scanned subnet">
+        <i class="sitemap icon"></i><span id="subnetLabel">…</span>
     </div>
-    <div class="ui modal" id="modal_contents" style="background-color:#4d4d4d; color:#f2f2f2"></div>
-    <div id="TableContents"><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p><p>&nbsp;</p></div>
+    <div class="spacer"></div>
+    <div class="stats" id="statsBar"></div>
+    <button class="btn primary" id="scanBtn"><i class="bolt icon"></i><span>Scan network</span></button>
+    <button class="btn ghost icon" id="refreshBtn" title="Refresh now"><i class="redo icon"></i></button>
+    <button class="btn ghost icon" id="moreBtn" title="More"><i class="ellipsis vertical icon"></i></button>
+</header>
+
+<div class="toolbar">
+    <div class="searchbox" id="searchBox">
+        <i class="search icon"></i>
+        <input id="searchInput" type="text" placeholder="Filter hosts, IPs, vendors, ports…" autocomplete="off">
+        <button id="searchClear" title="Clear filter">&times;</button>
+    </div>
+    <div class="chips" id="filterChips">
+        <button class="chip active" data-filter="all">All</button>
+        <button class="chip" data-filter="online">Online</button>
+        <button class="chip" data-filter="offline">Offline</button>
+        <button class="chip" data-filter="ports">With ports</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="lastscan" id="lastScanLabel"></div>
 </div>
+
+<div class="scanbanner hidden" id="scanBanner">
+    <i class="notched circle loading icon"></i>
+    <span id="scanBannerText">Scanning…</span>
+    <div class="bar"><span></span></div>
+    <button class="btn small danger" id="abortBtn"><i class="stop icon"></i>Abort</button>
+</div>
+
+<main id="main">
+    <div class="tablewrap">
+        <div class="empty" id="emptyState">
+            <i class="search icon big"></i>
+            <h3>Loading hosts…</h3>
+        </div>
+    </div>
+</main>
+
+<footer id="footer"></footer>
+
+<div class="ui modal" id="modal"></div>
+<div id="toasts"></div>
+
 </body>
 </html>

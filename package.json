@@ -1,32 +1,28 @@
 {
   "name": "homenetmon",
   "description": "Home network monitor",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "main": "app.mjs",
   "bin": "app.mjs",
+  "type": "module",
   "scripts": {
-    "start": "npm ci; node app.mjs",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "debug": "export DEBUG=true; npm ci; node app.mjs",
-    "devel": "export DEBUG=true; nodemon --ignore '*.json' --ignore sessions --ignore public app.mjs"
+    "start": "node app.mjs",
+    "debug": "DEBUG=true node app.mjs",
+    "devel": "DEBUG=true nodemon --ignore '*.json' --ignore sessions --ignore public app.mjs",
+    "test": "node --test tests/*.test.mjs"
   },
   "license": "MIT",
   "dependencies": {
-    "connect-redis": "^7.1.0",
     "cron": "^2.4.0",
     "default-gateway": "^6.0.3",
     "dnssd2": "^1.0.0",
     "express": "^4.18.2",
-    "express-session": "^1.17.3",
-    "fs": "^0.0.1-security",
-    "http": "0.0.1-security",
-    "ip": "^1.1.8",
     "ping": "^0.4.4",
     "redis": "^4.6.10",
     "xml2js": "^0.6.2"
   },
   "engines": {
-    "node": ">=14"
+    "node": ">=18"
   },
   "repository": {
     "type": "git",
@@ -35,10 +31,11 @@
   "pkg": {
     "scripts": ["**/*.mjs"],
     "assets": ["public/**/*", "services-db.json"],
-    "targets": ["node14-win", "node14-linux"],
+    "targets": ["node18-linux"],
     "outputPath": "dist"
   },
   "devDependencies": {
-    "csv-parser": "^3.0.0"
+    "csv-parser": "^3.0.0",
+    "nodemon": "^3.0.2"
   }
 }

@@ -1,872 +1,1004 @@
-var activedimmer='\
-    <p>&nbsp;</p>\
-    <p>&nbsp;</p>\
-    <div class="ui active dimmer">\
-    <div class="ui text loader">Loading</div>\
-    </div>'
-var globalsetinterval={}; //global object of timeout functions
-var globalnmapstatus=false; //global nmap status flag 
+/*
+ * homenetmon web UI
+ * Vanilla JS renderer, jQuery is only used for the Semantic UI modal component.
+ */
+'use strict';
 
-function ip2int(ip) { // Convert decimal number representation to IP dotted address
-    var d = ip.split('.');
-    return ((((((+d[0])*256)+(+d[1]))*256)+(+d[2]))*256)+(+d[3]);
+var S = {
+    hosts: {},          // mac -> host
+    now: 0,             // server time of the last hosts fetch
+    status: null,       // /api/status payload
+    settings: null,     // /api/getsettings payload
+    filter: localStorage.getItem('hnm.filter') || 'all',
+    search: '',
+    sort: JSON.parse(localStorage.getItem('hnm.sort') || '{"key":"ip","dir":1}'),
+    scanning: false,
+    scanSignature: '',
+    dataSignature: '',
+    editing: false,
+    pendingRender: false,
+    booted: false,
+    lastStatusPoll: 0,
+    lastSweep: 0
+};
+
+/* ------------------------------------------------------------------ utils */
+function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function int2ip(num) { // Convert IP dotted address to representing decimal number
-    var ip = num%256;
-    for (var i = 3; i > 0; i--)
-    {
-        num = Math.floor(num/256);
-        ip = num%256 + '.' + ip;
-    }
-    return ip;
+function attr(value) { return esc(value); }
+
+function ip2int(ip) {
+    var d = String(ip || '').split('.');
+    if (d.length !== 4) return 0;
+    return (((((+d[0]) * 256) + (+d[1])) * 256) + (+d[2])) * 256 + (+d[3]);
 }
 
-function findinArray(arr,strng){ // Function to find string in array and return array index or -1
-  for (var aidx=0;aidx<arr.length;aidx++ ){
-      if (arr[aidx]==strng){
-          return aidx;
-      }
-  }
-  return -1;
+function ago(ms) {
+    if (!ms) return 'never';
+    var s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    if (s < 86400) return Math.round(s / 3600) + 'h ago';
+    return Math.round(s / 86400) + 'd ago';
+}
+
+function clockTime(ms) {
+    if (!ms) return '';
+    var d = new Date(ms);
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function secondsToHms(d) {
-    d = Number(d);
-    var h = Math.floor(d / 3600);
-    var m = Math.floor(d % 3600 / 60);
-    var s = Math.floor(d % 3600 % 60);
-
-    var hDisplay = h > 0 ? h + (h == 1 ? " hour, " : " hours, ") : "";
-    var mDisplay = m > 0 ? m + (m == 1 ? " minute, " : " minutes, ") : "";
-    var sDisplay = s > 0 ? s + (s == 1 ? " second" : " seconds") : "";
-    return hDisplay + mDisplay + sDisplay; 
+    d = Number(d) || 0;
+    var h = Math.floor(d / 3600), m = Math.floor(d % 3600 / 60), s = Math.floor(d % 60);
+    var out = [];
+    if (h) out.push(h + 'h');
+    if (m) out.push(m + 'm');
+    if (s || out.length === 0) out.push(s + 's');
+    return out.join(' ');
 }
 
-function setCookie(cname, cvalue, cexpire) { //function to set a cookie
-  var expires='';
-  if (typeof(cexpire) != 'undefined'){
-    var d = new Date();
-    d.setTime(d.getTime() + cexpire);
-    expires = '; expires='+ d.toUTCString();
-  }
-  document.cookie = cname + '=' + cvalue + expires + '; path=/';
-}
-
-function getCookie(cname) { //function to read a single cookie value
-  var name = cname + "=";
-  var decodedCookie = decodeURIComponent(document.cookie);
-  var ca = decodedCookie.split(';');
-  for(var i = 0; i <ca.length; i++) {
-    var c = ca[i];
-    while (c.charAt(0) == ' ') {
-      c = c.substring(1);
+function toast(message, kind) {
+    var wrap = document.getElementById('toasts');
+    var el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    if (Array.isArray(message)) {
+        el.innerHTML = '<b>' + esc(message[0]) + '</b><span>' + esc(message[1] || '') + '</span>';
+    } else {
+        el.innerHTML = '<b>' + esc(message) + '</b>';
     }
-    if (c.indexOf(name) == 0) {
-      return c.substring(name.length, c.length);
-    }
-  }
-  return false;
+    wrap.appendChild(el);
+    setTimeout(function () { el.remove(); }, kind === 'error' ? 7000 : 3500);
 }
 
-function setClipboard(value,elem) { //function to copy specified text to clipboard and change data tooltip for 1 sec to Copied
-    var tempInput = document.createElement("input");
-    tempInput.style = "position: absolute; left: -1000px; top: -1000px";
-    tempInput.value = value;
-    document.body.appendChild(tempInput);
-    tempInput.select();
-    document.execCommand("copy");
-    document.body.removeChild(tempInput);
-    elem.parentElement.setAttribute("data-tooltip","Copied");
-    setTimeout(function(){elem.parentElement.setAttribute("data-tooltip","Copy");},1000);
+async function api(url, options) {
+    var resp = await fetch(url, options);
+    var text = await resp.text();
+    var data;
+    try { data = text ? JSON.parse(text) : {}; }
+    catch (e) { throw new Error('Bad response from the server'); }
+    return data;
+}
+
+function post(url, body) {
+    return api(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {})
+    });
+}
+
+function isOffline(host) {
+    if (S.scanning) return false; // no fresh reachability data while a scan runs
+    var limit = (S.status && S.status.offlineafter) ? S.status.offlineafter : 300000;
+    return !host.lastseen || (Date.now() - host.lastseen) > limit;
+}
+
+/* ------------------------------------------------------------------ ports */
+var WEB_PORTS = [80, 81, 443, 1880, 3000, 5000, 5001, 8000, 8008, 8009, 8080, 8081, 8088, 8090, 8123, 8443, 8888, 9000, 9090, 10080, 30450];
+var RISK_PORTS = [21, 23, 139, 445, 512, 513, 514, 3389, 5900, 5901, 2375, 6379, 11211, 27017, 3306, 5432, 9200];
+var DB_PORTS = [1433, 1521, 3306, 5432, 6379, 27017, 9042, 9200];
+
+function portClass(port) {
+    if (DB_PORTS.indexOf(port) >= 0) return 'db';
+    if (RISK_PORTS.indexOf(port) >= 0) return 'risk';
+    if (WEB_PORTS.indexOf(port) >= 0 || port === 22 || port === 53 || port === 631 || port === 9100) return 'web';
+    return '';
+}
+
+function portLink(host, port, proto) {
+    var scheme = '';
+    if (proto !== 'tcp') return null;
+    if (port === 443 || port === 8443 || port === 5001 || port === 8444) scheme = 'https';
+    else if (WEB_PORTS.indexOf(port) >= 0) scheme = 'http';
+    else if (port === 22) scheme = 'ssh';
+    else if (port === 21) scheme = 'ftp';
+    else if (port === 554 || port === 8554) scheme = 'rtsp';
+    if (!scheme) return null;
+    return scheme + '://' + host.ipaddr + ':' + port;
+}
+
+function renderPorts(host) {
+    var tcp = (host.ports && host.ports.tcp) || {};
+    var udp = (host.ports && host.ports.udp) || {};
+    var tcpPorts = Object.keys(tcp).map(Number).sort(function (a, b) { return a - b; });
+    var udpPorts = Object.keys(udp).map(Number).sort(function (a, b) { return a - b; });
+    if (tcpPorts.length === 0 && udpPorts.length === 0) {
+        if (parseInt(host.scanning, 10) === 1) {
+            return '<span class="scanning-tag"><i class="notched circle loading icon"></i>Scanning…</span>';
+        }
+        return host.lastscanned
+            ? '<span class="noports">no open ports</span>'
+            : '<span class="noports">not port scanned yet</span>';
+    }
+    var html = '<div class="ports">';
+    var render = function (port, proto) {
+        var svc = proto === 'tcp' ? (tcp[port] || {}) : (udp[port] || {});
+        var title = port + '/' + proto + (svc.name ? ' ' + svc.name : '') + (svc.desc ? ' — ' + svc.desc : '');
+        var cls = 'port ' + portClass(port) + (proto === 'udp' ? ' udp' : '');
+        var link = portLink(host, port, proto);
+        var inner = esc(port) + (proto === 'udp' ? '<span style="font-size:9px;opacity:.6">/u</span>' : '');
+        if (link) return '<span class="' + cls + '" title="' + attr(title) + '"><a href="' + attr(link) + '" target="_blank" rel="noopener">' + inner + '</a></span>';
+        return '<span class="' + cls + '" title="' + attr(title) + '">' + inner + '</span>';
+    };
+    tcpPorts.forEach(function (p) { html += render(p, 'tcp'); });
+    udpPorts.forEach(function (p) { html += render(p, 'udp'); });
+    html += '</div>';
+    var total = tcpPorts.length + udpPorts.length;
+    html += '<div class="portcount">' + total + ' open port' + (total === 1 ? '' : 's') +
+        ' · last scanned ' + esc(ago(host.lastscanned)) + '</div>';
+    return html;
+}
+
+function deviceIcon(host) {
+    var ports = Object.keys((host.ports && host.ports.tcp) || {}).map(Number);
+    var vendor = (host.vendor || '').toLowerCase();
+    if (ports.indexOf(9100) >= 0 || ports.indexOf(631) >= 0 || ports.indexOf(515) >= 0) return 'print';
+    if (ports.indexOf(554) >= 0 || ports.indexOf(8554) >= 0 || /hikvision|dahua|axis|reolink/.test(vendor)) return 'video camera';
+    if (/synology|qnap|truenas|buffalo|western digital/.test(vendor) || (ports.indexOf(445) >= 0 && (ports.indexOf(5000) >= 0 || ports.indexOf(5001) >= 0))) return 'hdd';
+    if (/ubiquiti|tp-link|netgear|asus|d-link|mikrotik|cisco|aruba|zyxel|avm/.test(vendor)) return 'wifi';
+    if (ports.indexOf(8009) >= 0 || ports.indexOf(9080) >= 0 || /roku|samsung|lge|vizio|sonos/.test(vendor)) return 'tv';
+    if (/apple/.test(vendor)) return 'apple';
+    if (/raspberry/.test(vendor)) return 'microchip';
+    if (ports.indexOf(3389) >= 0) return 'windows';
+    if (ports.indexOf(22) >= 0 && ports.length <= 3) return 'terminal';
+    if (ports.length >= 4) return 'server';
+    if (/intel|realtek|dell|hp|lenovo|gigabyte|asustek/.test(vendor)) return 'laptop';
+    return 'microchip';
+}
+
+function detectedNames(host) {
+    var names = [];
+    if (host.netbiosname) names.push(host.netbiosname);
+    if (host.mdnsname) names.push(host.mdnsname);
+    if (host.mdnshostname) names.push(host.mdnshostname);
+    (host.dnsnames || []).forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
+    return names;
+}
+
+/* ------------------------------------------------------------------ filter / sort */
+function hostHaystack(host) {
+    if (!host._hay) {
+        var parts = [host.ipaddr, host.mac, host.name, host.vendor, host.netbiosname, host.mdnsname, host.mdnshostname]
+            .concat(host.dnsnames || []);
+        var ports = host.ports || {};
+        ['tcp', 'udp'].forEach(function (proto) {
+            Object.keys(ports[proto] || {}).forEach(function (port) {
+                parts.push(port);
+                if (ports[proto][port] && ports[proto][port].name) parts.push(ports[proto][port].name);
+            });
+        });
+        host._hay = parts.filter(Boolean).join(' ').toLowerCase();
+    }
+    return host._hay;
+}
+
+function hostPortCount(host) {
+    var p = host.ports || {};
+    return Object.keys(p.tcp || {}).length + Object.keys(p.udp || {}).length;
+}
+
+function visibleHosts() {
+    var list = Object.keys(S.hosts).map(function (mac) { return S.hosts[mac]; }).filter(Boolean);
+    var needle = S.search.trim().toLowerCase();
+    return list.filter(function (host) {
+        var offline = isOffline(host);
+        if (S.filter === 'online' && offline) return false;
+        if (S.filter === 'offline' && !offline) return false;
+        if (S.filter === 'ports' && hostPortCount(host) === 0) return false;
+        if (needle !== '') {
+            // every word must match, so "192.168 ssh" works
+            return needle.split(/\s+/).every(function (word) { return hostHaystack(host).indexOf(word) >= 0; });
+        }
+        return true;
+    });
+}
+
+function sortHosts(list) {
+    var key = S.sort.key, dir = S.sort.dir;
+    var value = function (host) {
+        switch (key) {
+            case 'name': return (host.name || detectedNames(host)[0] || '').toLowerCase();
+            case 'ip': return ip2int(host.ipaddr);
+            case 'mac': return host.mac || '';
+            case 'ports': return hostPortCount(host);
+            case 'lastseen': return host.lastseen || 0;
+            case 'status': return isOffline(host) ? 0 : 1;
+            default: return 0;
+        }
+    };
+    return list.sort(function (a, b) {
+        var va = value(a), vb = value(b);
+        if (va === '' && typeof vb === 'string') return 1;   // unnamed hosts go last
+        if (vb === '' && typeof va === 'string') return -1;
+        if (va < vb) return -1 * dir;
+        if (va > vb) return 1 * dir;
+        return ip2int(a.ipaddr) - ip2int(b.ipaddr);
+    });
+}
+
+/* ------------------------------------------------------------------ render */
+function render() {
+    renderTopbar();
+    renderTable();
+    renderFooter();
+    S.dataSignature = signature();
+}
+
+function signature() {
+    return JSON.stringify(Object.keys(S.hosts).sort().map(function (mac) {
+        var h = S.hosts[mac];
+        return [h.mac, h.ipaddr, h.name, h.lastseen, h.latency, h.scanning, hostPortCount(h), isOffline(h)];
+    }));
+}
+
+function renderTopbar() {
+    var st = S.status;
+    var subnetLabel = document.getElementById('subnetLabel');
+    if (st) subnetLabel.textContent = st.subnet || '—';
+    var hosts = Object.keys(S.hosts).length;
+    var online = 0;
+    Object.keys(S.hosts).forEach(function (mac) { if (!isOffline(S.hosts[mac])) online++; });
+    document.getElementById('statsBar').innerHTML =
+        '<span><span class="dot"></span><b>' + online + '</b> online</span>' +
+        '<span><span class="dot off"></span><b>' + (hosts - online) + '</b> offline</span>' +
+        '<span><b>' + hosts + '</b> total</span>';
+
+    var scanBtn = document.getElementById('scanBtn');
+    if (S.scanning) {
+        scanBtn.className = 'btn danger';
+        scanBtn.innerHTML = '<i class="stop icon"></i><span>Abort scan</span>';
+    } else {
+        scanBtn.className = 'btn primary';
+        scanBtn.innerHTML = '<i class="bolt icon"></i><span>Scan network</span>';
+    }
+    scanBtn.disabled = false;
+
+    var banner = document.getElementById('scanBanner');
+    if (S.scanning) {
+        banner.classList.remove('hidden');
+        var info = (st && st.scan) || {};
+        var elapsed = info.started ? Math.round((Date.now() - info.started) / 1000) : 0;
+        document.getElementById('scanBannerText').textContent =
+            'Scanning ' + (info.scope === 'host' ? 'host ' : 'network ') + (info.target || '') +
+            (info.type === 'discovery' ? ' (discovery)' : ' (port scan)') +
+            ' · ' + (info.hosts || 0) + ' hosts found · ' + secondsToHms(elapsed);
+    } else {
+        banner.classList.add('hidden');
+    }
+
+    var lastScan = st && st.lastscan;
+    var label = document.getElementById('lastScanLabel');
+    if (lastScan && lastScan.runstats) {
+        label.innerHTML = '<i class="clock outline icon"></i>Last scan ' +
+            esc(lastScan.runstats.startstr || '') + ' · ' +
+            esc(lastScan.runstats.hosts_found !== undefined ? lastScan.runstats.hosts_found : (lastScan.hosts ? lastScan.hosts.up : '?')) + ' hosts · ' +
+            esc(secondsToHms(lastScan.runstats.elapsed));
+    } else {
+        label.innerHTML = '<i class="clock outline icon"></i>No scan has been completed yet';
+    }
+}
+
+function renderFooter() {
+    var st = S.status || {};
+    document.getElementById('footer').innerHTML =
+        '<span>homenetmon v' + esc(st.version || '?') + '</span>' +
+        (st.nmapversion ? '<span>nmap ' + esc(st.nmapversion) + '</span>' : '') +
+        '<span>local ' + esc(st.localip || '?') + '</span>' +
+        '<span>scanned subnet ' + esc(st.subnet || '?') + '</span>' +
+        '<span>uptime ' + esc(secondsToHms(st.uptime)) + '</span>' +
+        '<span style="margin-left:auto">refresh every ' + esc(st.monitorinterval || '0') + 's</span>';
+}
+
+function renderTable() {
+    if (S.editing) { S.pendingRender = true; return; }
+    var wrap = document.querySelector('.tablewrap');
+    var list = sortHosts(visibleHosts());
+
+    if (Object.keys(S.hosts).length === 0) {
+        wrap.innerHTML = '<div class="empty">' +
+            '<i class="search icon big"></i>' +
+            '<h3>No hosts discovered yet</h3>' +
+            '<p>Run a network scan to discover devices on ' + esc((S.status && S.status.subnet) || 'your network') + '.</p>' +
+            '<button class="btn primary" data-action="scan-dialog"><i class="bolt icon"></i>Scan network</button>' +
+            '</div>';
+        return;
+    }
+    if (list.length === 0) {
+        wrap.innerHTML = '<div class="empty"><i class="filter icon big"></i><h3>Nothing matches this filter</h3>' +
+            '<p>Try a different search term or reset the filters.</p>' +
+            '<button class="btn" data-action="clear-filters">Clear filters</button></div>';
+        return;
+    }
+
+    var cols = [
+        { key: 'status', label: '', cls: 'nosort col-status' },
+        { key: 'name', label: 'Host', cls: '' },
+        { key: 'ip', label: 'IP address', cls: '' },
+        { key: 'mac', label: 'MAC / vendor', cls: 'col-mac' },
+        { key: 'ports', label: 'Open ports', cls: '' },
+        { key: 'lastseen', label: 'Last seen', cls: 'col-seen' },
+        { key: null, label: '', cls: 'nosort' }
+    ];
+    var html = '<table class="hosts"><thead><tr>';
+    cols.forEach(function (col) {
+        var sorted = col.key && S.sort.key === col.key;
+        html += '<th class="' + col.cls + (sorted ? ' sorted' : '') + '"' +
+            (col.key ? ' data-action="sort" data-key="' + col.key + '"' : '') + '>' +
+            esc(col.label) +
+            (col.key ? ' <i class="sorticon ' + (sorted ? (S.sort.dir === 1 ? 'sort up' : 'sort down') : 'sort') + ' icon"></i>' : '') +
+            '</th>';
+    });
+    html += '</tr></thead><tbody>';
+    list.forEach(function (host) { html += rowHtml(host); });
+    html += '</tbody></table>';
+    wrap.innerHTML = html;
+}
+
+function rowHtml(host) {
+    var offline = isOffline(host);
+    var latency = parseFloat(host.latency);
+    var latClass = (!isFinite(latency) || latency < 0) ? 'bad' : (latency < 20 ? 'good' : (latency < 80 ? 'mid' : 'bad'));
+    var latText = (!isFinite(latency) || latency < 0) ? 'unreachable' : latency.toFixed(1) + ' ms';
+    var names = detectedNames(host);
+    var suggested = names.length > 0 ? names[0] : '';
+    var name = (host.name || '').trim();
+    var otherNames = name === '' ? names.slice(1) : names.filter(function (n) { return n !== name; });
+    var dotClass = offline ? 'off' : (latency < 0 ? 'warn' : '');
+    var seenFresh = (Date.now() - (host.lastseen || 0)) < 120000;
+
+    var out = '<tr class="' + (offline ? 'offline' : '') + '" data-mac="' + attr(host.mac) + '">';
+    out += '<td class="col-status"><span class="statusdot ' + dotClass + '" title="' +
+        attr(offline ? 'Offline, last seen ' + ago(host.lastseen) : 'Online, ' + latText) + '"></span></td>';
+
+    out += '<td><div class="hostcell"><i class="' + attr(deviceIcon(host)) + ' icon devicon"></i><div style="min-width:0">' +
+        '<div class="namerow"><input class="nameinput" data-mac="' + attr(host.mac) + '" data-original="' + attr(name) + '" value="' + attr(name) + '" placeholder="' + attr(suggested || 'unnamed device') + '" spellcheck="false" title="Click to rename, press Enter to save"></div>';
+    if (otherNames.length > 0) {
+        out += '<div class="detected">' + otherNames.map(function (n) { return esc(n); }).join(' · ') + '</div>';
+    }
+    out += '</div></div></td>';
+
+    out += '<td><div class="ipcell"><span class="mono">' + esc(host.ipaddr) + '</span></div>' +
+        '<div class="lat ' + latClass + '">' + esc(latText) + (offline ? '' : ' · ' + esc(ago(host.lastseen))) + '</div></td>';
+
+    out += '<td class="col-mac"><span class="mono">' + esc(host.mac) + '</span>' +
+        (host.vendor ? '<div class="vendor">' + esc(host.vendor) + '</div>' : '') + '</td>';
+
+    out += '<td>' + renderPorts(host) + '</td>';
+
+    out += '<td class="col-seen"><span class="ago' + (seenFresh ? ' fresh' : '') + '" title="First seen ' + attr(ago(host.firstseen)) + '">' +
+        esc(ago(host.lastseen)) + '</span></td>';
+
+    out += '<td><div class="rowactions">' +
+        '<button title="Copy IP" data-action="copy" data-value="' + attr(host.ipaddr) + '"><i class="copy outline icon"></i></button>' +
+        '<button title="Scan this host" data-action="scan-host"><i class="sync alternate icon"></i></button>' +
+        '<button title="Ping" data-action="ping"><i class="heartbeat icon"></i></button>' +
+        '<button class="del" title="Delete host" data-action="delete"><i class="trash alternate icon"></i></button>' +
+        '</div></td>';
+    out += '</tr>';
+    return out;
+}
+
+/* ------------------------------------------------------------------ data loading */
+async function loadHosts() {
+    try {
+        var data = await api('/api/hosts');
+        S.hosts = data.hosts || {};
+        S.now = data.now || Date.now();
+        Object.keys(S.hosts).forEach(function (mac) { if (S.hosts[mac]) delete S.hosts[mac]._hay; });
+        render();
+    } catch (error) {
+        toast(['Cannot reach the application', error.message || ''], 'error');
+    }
+}
+
+async function loadStatus() {
+    try {
+        S.status = await api('/api/status');
+        S.scanning = !!S.status.scanning;
+        if (S.scanSignature !== signature() + JSON.stringify(S.status.scan) + S.scanning) {
+            S.scanSignature = signature() + JSON.stringify(S.status.scan) + S.scanning;
+        }
+        renderTopbar();
+        renderFooter();
+    } catch (error) {
+        toast(['Application is not available', error.message || ''], 'error');
+    }
+}
+
+async function loadSettings() {
+    try { S.settings = await api('/api/getsettings'); }
+    catch (error) { S.settings = null; }
+    return S.settings;
+}
+
+/* ------------------------------------------------------------------ actions */
+async function runScan(target, type, options) {
+    try {
+        var data = await post('/api/netscan', { ip: target, type: type, options: options });
+        if (data.err) { toast(data.err, 'error'); return false; }
+        S.scanning = true;
+        renderTopbar();
+        toast(data.msg, 'success');
+        setTimeout(loadStatus, 800);
+        return true;
+    } catch (error) {
+        toast(['Unable to start the scan', error.message || ''], 'error');
+        return false;
+    }
+}
+
+async function abortScan() {
+    try {
+        var data = await post('/api/abortscan', {});
+        if (data.err) {
+            // the scan may have finished between the click and the request
+            if (/not running/i.test((data.err[1] || ''))) toast(['Scan already finished', '']);
+            else toast(data.err, 'error');
+        } else toast(data.msg, 'success');
+        setTimeout(loadStatus, 400);
+    } catch (error) {
+        toast(['Unable to abort the scan', error.message || ''], 'error');
+    }
+}
+
+async function saveName(input) {
+    var mac = input.dataset.mac;
+    var value = input.value.trim();
+    if (value === input.dataset.original) return;
+    input.classList.add('saving');
+    try {
+        var data = await post('/api/setname', { mac: mac, newname: value });
+        input.classList.remove('saving');
+        if (data.err) { toast(data.err, 'error'); input.value = input.dataset.original; return; }
+        input.dataset.original = value;
+        if (S.hosts[mac]) S.hosts[mac].name = value;
+        toast(['Name saved', value || 'cleared'], 'success');
+        render();
+    } catch (error) {
+        input.classList.remove('saving');
+        toast(['Unable to save the name', error.message || ''], 'error');
+    }
+}
+
+async function deleteHost(mac, ipaddr) {
+    confirmModal('Delete host', 'Delete ' + esc(ipaddr) + ' (' + esc(mac) + ')?<br><span style="color:#8695ab">The device will reappear on the next scan if it is still online.</span>',
+        async function () {
+            var data = await post('/api/deletehost', { mac: mac, ip: ipaddr });
+            if (data.err) { toast(data.err, 'error'); return; }
+            delete S.hosts[mac];
+            render();
+            toast(['Host deleted', ipaddr], 'success');
+        });
+}
+
+async function pingHost(mac) {
+    var host = S.hosts[mac];
+    if (!host) return;
+    try {
+        var data = await post('/api/ping', { ip: host.ipaddr });
+        if (data.err) { toast(data.err, 'error'); return; }
+        if (data.latency >= 0) toast(['Host is online', host.ipaddr + ' · ' + data.latency.toFixed(1) + ' ms'], 'success');
+        else toast(['Host did not answer', host.ipaddr], 'error');
+        loadHosts();
+    } catch (error) { toast([error.message || 'Ping failed'], 'error'); }
+}
+
+function copyText(text) {
+    var helper = function () {
+        var temp = document.createElement('textarea');
+        temp.value = text;
+        temp.style.position = 'fixed';
+        temp.style.left = '-1000px';
+        document.body.appendChild(temp);
+        temp.select();
+        try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+        document.body.removeChild(temp);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).catch(helper);
+    } else helper();
+    toast(['Copied', text], 'success');
+}
+
+/* ------------------------------------------------------------------ modals */
+function openModal(html, extraClass) {
+    var modal = document.getElementById('modal');
+    modal.className = 'ui modal ' + (extraClass || '');
+    modal.innerHTML = html;
+    $(modal).modal({
+        closable: true,
+        detachable: false,
+        autofocus: false,
+        onHide: function () { modal.innerHTML = ''; }
+    }).modal('show');
+}
+
+function closeModal() { $('#modal').modal('hide'); }
+
+function confirmModal(title, body, onConfirm) {
+    window.__hnmConfirm = onConfirm;
+    openModal(
+        '<div class="modal-head"><i class="exclamation triangle icon" style="color:#f59e0b"></i>' + esc(title) + '</div>' +
+        '<div class="modal-body"><p style="line-height:1.55;margin:4px 0 12px">' + body + '</p></div>' +
+        '<div class="modal-actions"><button class="btn" data-action="modal-close">Cancel</button>' +
+        '<button class="btn danger" data-action="modal-confirm">Yes, do it</button></div>', 'small');
+}
+
+function scanDialog(mac) {
+    var host = mac ? S.hosts[mac] : null;
+    var isHost = !!host;
+    var defSpeed = (S.settings && S.settings.speed) || 5;
+    var defPorts = (S.settings && S.settings.ports) || 1000;
+    var defUdp = (S.settings && S.settings.udpports) || 20;
+    var html = '<div class="modal-head"><i class="bolt icon" style="color:#3b82f6"></i>Scan ' + esc(isHost ? host.ipaddr : (S.status ? S.status.subnet : 'network')) + '</div>' +
+        '<div class="modal-body">';
+    if (!isHost) {
+        html += '<div class="radio-cards">' +
+            '<div class="radio-card active" data-scanmode="discovery"><b><i class="search icon"></i> Quick discovery</b>' +
+            '<span>Finds every device using ARP and mDNS. Takes a few seconds and is safe to run often.</span></div>' +
+            '<div class="radio-card" data-scanmode="portscan"><b><i class="plug icon"></i> Full port scan</b>' +
+            '<span>Scans ports on every host. Much slower — minutes on a /24 network.</span></div></div>';
+    } else {
+        html += '<div class="radio-cards"><div class="radio-card active" style="cursor:default"><b><i class="plug icon"></i> Port scan</b>' +
+            '<span>Rescan open ports of ' + esc(host.name || host.ipaddr) + '.</span></div></div>';
+    }
+    html += '<div class="grid2">' +
+        '<div class="field"><label>Scan speed</label><select id="scanSpeed">' +
+        '<option value="5">5 — fast, may miss slow ports</option>' +
+        '<option value="4">4 — normal</option>' +
+        '<option value="3">3 — slower, more accurate</option>' +
+        '<option value="2">2 — thorough</option>' +
+        '<option value="1">1 — paranoid</option></select></div>' +
+        '<div class="field"><label>TCP ports</label><select id="scanPorts">' +
+        '<option value="100">top 100</option>' +
+        '<option value="1000">top 1000</option>' +
+        '<option value="1500">top 1500</option>' +
+        '<option value="2000">top 2000</option>' +
+        '<option value="5000">top 5000</option>' +
+        '<option value="10000">top 10000</option>' +
+        '<option value="65535">all 65535 ports (very slow)</option></select></div>' +
+        '</div>' +
+        '<div class="field"><label>UDP ports</label><select id="scanUdp">' +
+        '<option value="0">none — fastest</option>' +
+        '<option value="20">top 20 (recommended)</option>' +
+        '<option value="50">top 50</option>' +
+        '<option value="100">top 100 (slow)</option>' +
+        '<option value="1000">top 1000 (very slow)</option></select>' +
+        '<div class="hint">UDP scans are much slower than TCP. Most devices need only a few.</div></div>' +
+        '</div>' +
+        '<div class="modal-actions"><button class="btn" data-action="modal-close">Cancel</button>' +
+        '<button class="btn primary" data-action="start-scan" data-mac="' + attr(mac || '') + '"><i class="bolt icon"></i>Start scan</button></div>';
+    openModal(html);
+
+    var mode = isHost ? 'portscan' : 'discovery';
+    document.getElementById('scanSpeed').value = defSpeed;
+    document.getElementById('scanPorts').value = String(defPorts);
+    document.getElementById('scanUdp').value = String(defUdp);
+    document.querySelectorAll('[data-scanmode]').forEach(function (el) {
+        el.onclick = function () {
+            mode = el.dataset.scanmode;
+            document.querySelectorAll('[data-scanmode]').forEach(function (x) { x.classList.remove('active'); });
+            el.classList.add('active');
+            var portsel = document.getElementById('scanPorts').parentElement;
+            portsel.style.opacity = mode === 'discovery' ? '.4' : '1';
+            document.getElementById('scanSpeed').parentElement.style.opacity = mode === 'discovery' ? '.4' : '1';
+            document.getElementById('scanUdp').parentElement.style.opacity = mode === 'discovery' ? '.4' : '1';
+        };
+    });
+    S.scanDialogMode = mode;
+}
+
+async function settingsDialog() {
+    await loadSettings();
+    var s = S.settings || {};
+    var subnetOptions = (s.localsubnet || []).slice();
+    var currentSubnet = (s.subnet || '') + '/' + (s.netmask || '24');
+    if (subnetOptions.indexOf(currentSubnet) < 0 && s.subnet) subnetOptions.unshift(currentSubnet);
+    var html = '<div class="modal-head"><i class="settings icon"></i>Settings</div><div class="modal-body">' +
+        '<h4 class="sect">Network</h4>' +
+        '<div class="grid2">' +
+        '<div class="field"><label>Subnet to scan</label><select id="setSubnet">' +
+        subnetOptions.map(function (sn) {
+            return '<option value="' + attr(sn) + '">' + esc(sn) + '</option>';
+        }).join('') + '</select><div class="hint">Detected local subnets are listed first.</div></div>' +
+        '<div class="field"><label>Netmask (bits)</label><input type="number" id="setNetmask" min="8" max="32" value="' + attr(s.netmask || '24') + '"></div>' +
+        '</div>' +
+        '<div class="grid2">' +
+        '<div class="field"><label>Default TCP ports</label><select id="setPorts">' +
+        [100, 1000, 1500, 2000, 5000, 10000, 65535].map(function (p) {
+            return '<option value="' + p + '">top ' + p + (p === 65535 ? ' (all)' : '') + '</option>';
+        }).join('') + '</select></div>' +
+        '<div class="field"><label>Default UDP ports</label><select id="setUdp">' +
+        [0, 20, 50, 100, 1000].map(function (p) {
+            return '<option value="' + p + '">' + (p === 0 ? 'none' : 'top ' + p) + '</option>';
+        }).join('') + '</select></div>' +
+        '</div>' +
+        '<div class="grid2">' +
+        '<div class="field"><label>Scan speed</label><select id="setSpeed">' +
+        [5, 4, 3, 2, 1].map(function (p) { return '<option value="' + p + '">' + p + '</option>'; }).join('') +
+        '</select></div>' +
+        '<div class="field"><label>UI refresh interval (seconds)</label><input type="number" id="setMonitor" min="0" max="3600" value="' + attr(s.monitorinterval || 30) + '"><div class="hint">0 disables automatic refresh</div></div>' +
+        '</div>' +
+        '<h4 class="sect">Scheduled scan</h4>' +
+        '<div class="grid2">' +
+        '<div class="field"><label>Cron expression</label><input type="text" id="setCron" value="' + attr(s.cronexpr || '30 3 * * *') + '">' +
+        '<div class="hint">minute hour day month weekday — e.g. <code>30 3 * * *</code></div></div>' +
+        '<div class="field"><label>&nbsp;</label><div class="checkrow"><input type="checkbox" id="setCronEnable"' + (s.cronenable ? ' checked' : '') + '><label for="setCronEnable">Enable scheduled scan</label></div></div>' +
+        '</div>' +
+        '<div class="hint" style="margin-top:4px">Version ' + esc(s.version || '?') + ' · nmap ' + esc(s.nmapversion || 'unknown') + '</div>' +
+        '</div>' +
+        '<div class="modal-actions"><button class="btn" data-action="modal-close">Cancel</button>' +
+        '<button class="btn primary" data-action="save-settings">Save settings</button></div>';
+    openModal(html, 'small');
+    document.getElementById('setPorts').value = String(s.ports || 1000);
+    document.getElementById('setUdp').value = String(s.udpports === undefined ? 20 : s.udpports);
+    document.getElementById('setSpeed').value = String(s.speed || 5);
+    document.getElementById('setSubnet').value = currentSubnet;
+    document.getElementById('setSubnet').onchange = function () {
+        var parts = this.value.split('/');
+        if (parts.length === 2) document.getElementById('setNetmask').value = parts[1];
+    };
+    S.firstRun = (s.firstrun == 1);
+}
+
+async function saveSettings() {
+    var subnet = document.getElementById('setSubnet').value.split('/')[0];
+    var body = {
+        subnet: subnet,
+        netmask: document.getElementById('setNetmask').value,
+        ports: document.getElementById('setPorts').value,
+        udpports: document.getElementById('setUdp').value,
+        speed: document.getElementById('setSpeed').value,
+        monitorinterval: document.getElementById('setMonitor').value,
+        cronexpr: document.getElementById('setCron').value,
+        cronenable: document.getElementById('setCronEnable').checked
+    };
+    if (S.firstRun) body.firstrun = 'on';
+    try {
+        var data = await post('/api/savesettings', body);
+        if (data.err) { toast(data.err, 'error'); return; }
+        closeModal();
+        toast(data.msg || ['Saved', 'Settings were saved'], 'success');
+        await loadSettings();
+        await loadStatus();
+        setTimeout(loadHosts, 500);
+    } catch (error) {
+        toast(['Unable to save settings', error.message || ''], 'error');
+    }
+}
+
+function importExportDialog() {
+    var html = '<div class="modal-head"><i class="exchange icon"></i>Import / Export</div><div class="modal-body">' +
+        '<p style="color:#8695ab;margin-top:0">Host data contains custom names, ports and history.</p>' +
+        '<div class="field"><label>Export</label><div style="display:flex;gap:8px">' +
+        '<button class="btn" data-action="export-json"><i class="file code outline icon"></i>JSON</button>' +
+        '<button class="btn" data-action="export-csv"><i class="file excel outline icon"></i>CSV</button></div></div>' +
+        '<div class="field"><label>Import</label>' +
+        '<input type="file" id="importFile" accept=".json,application/json" style="display:none">' +
+        '<button class="btn" data-action="import-json"><i class="upload icon"></i>Choose JSON file…</button>' +
+        '<div class="hint">Import replaces the host database with the file contents.</div></div>' +
+        '</div><div class="modal-actions"><button class="btn" data-action="modal-close">Close</button></div>';
+    openModal(html, 'small');
+    document.getElementById('importFile').addEventListener('change', importFile);
 }
 
 function download(data, filename, type) {
-    var file = new Blob([data], {type: type});
-    if (window.navigator.msSaveOrOpenBlob) // IE10+
-        window.navigator.msSaveOrOpenBlob(file, filename);
-    else { // Others
-        var a = document.createElement("a"),
-                url = URL.createObjectURL(file);
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        setTimeout(function() {
-            document.body.removeChild(a);
-            window.URL.revokeObjectURL(url);  
-        }, 0); 
+    var blob = new Blob([data], { type: type });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
+}
+
+function hostsCSV() {
+    var cols = ['IP Address', 'MAC Address', 'Custom name', 'Detected names', 'Vendor', 'TCP ports', 'UDP ports', 'Latency', 'Last seen'];
+    var rows = [cols.map(function (c) { return '"' + c + '"'; }).join(',')];
+    var stamp = new Date().toISOString().slice(0, 10);
+    Object.keys(S.hosts).forEach(function (mac) {
+        var h = S.hosts[mac];
+        if (!h) return;
+        var tcp = Object.keys((h.ports && h.ports.tcp) || {}).join(' ');
+        var udp = Object.keys((h.ports && h.ports.udp) || {}).join(' ');
+        var row = [
+            h.ipaddr, h.mac, h.name || '', detectedNames(h).join(' / '), h.vendor || '', tcp, udp,
+            (isFinite(parseFloat(h.latency)) && h.latency >= 0) ? parseFloat(h.latency).toFixed(1) : '',
+            h.lastseen ? new Date(h.lastseen).toISOString() : ''
+        ];
+        rows.push(row.map(function (v) { return '"' + String(v === undefined ? '' : v).replace(/"/g, '""') + '"'; }).join(','));
+    });
+    var csv = rows.join('\r\n');
+    download(csv, 'homenetmon_hosts_' + stamp + '.csv', 'text/csv');
+    return csv;
+}
+
+async function importFile(event) {
+    var file = event.target.files[0];
+    if (!file) return;
+    try {
+        var text = await file.text();
+        var json = JSON.parse(text);
+        var data = await post('/api/importhostsjson', json);
+        if (data.err) { toast(data.err, 'error'); return; }
+        closeModal();
+        toast(data.msg, 'success');
+        await loadHosts();
+    } catch (error) {
+        toast(['Import failed', error.message || 'invalid JSON file'], 'error');
     }
 }
 
-function filterTable() { // function to filter table
-  var input = document.getElementById("TableFilter"); //input filter in the menu bar
-  var filter = input.value.toUpperCase(); // we perform case insensitive filtering
-  var table = document.getElementById("HostsTable"); //get our table to filter
-  var filtercolumns = table.querySelectorAll('th.filtrable'); // get filtrable columns from table header
-  var filtercolidx= []; // filtrable columns indexes;
-  for (i=0; i<filtercolumns.length; i++){
-    filtercolidx.push(filtercolumns[i].cellIndex);
-  }
-  var tbody = table.getElementsByTagName("tbody")[0]; //get table body, to exclude header from filtering
-  var tr = tbody.getElementsByTagName("tr"); // get all tr elements
-  for (i = 0; i < tr.length; i++) {
-    td=tr[i].getElementsByTagName("td"); // get all td elements
-    var matchfound=0;
-    for (j=0; j<filtercolidx.length; j++){ // go through all columns that are filtrable
-      var txtValue = td[filtercolidx[j]].textContent || td[filtercolidx[j]].innerText;
-      if (td[filtercolidx[j]].getAttribute('textvalue')){
-        txtValue=td[filtercolidx[j]].getAttribute('textvalue');
-      }
-      ////console.log('txtvalue=='+txtValue);
-      if (txtValue.toUpperCase().indexOf(filter) > -1) {
-        matchfound++;
-        break; // no need to process anything else as we have a match.
-      }
-    }
-    if (matchfound != 0){
-      tr[i].style.display = "";
+async function statsDialog() {
+    var last = null, history = [];
+    try { last = await api('/api/getlastscan'); } catch (e) { }
+    try { history = await api('/api/getscanhistory?limit=30'); } catch (e) { }
+    if (last && last.err) last = null;
+    if (!Array.isArray(history)) history = [];
+    var html = '<div class="modal-head"><i class="chart bar icon"></i>Scan statistics</div><div class="modal-body">';
+    if (!last || !last.runstats) {
+        html += '<p style="color:#8695ab">No scan has been completed yet.</p>';
     } else {
-      tr[i].style.display = "none";
-    }
-  }
-}
-
-function errorTableContents(errmsg){
-  document.getElementById("TableContents").innerHTML ='<div class="ui inverted placeholder segment"><div class="ui inverted icon header"><i class="exclamation triangle icon"></i>'+errmsg+'</div></div>';
-  $('#TableDimmer').removeClass('active');  
-}
-
-function getTableData(){ // get instance and volumes data from the backend
-  //console.log('getTableData');
-  fetch("api/gethosts").catch((error)=>{})
-  .then(response => response.json())
-  .then(data => {
-    generateTable(data);
-  })
-  .catch((error)=>{
-    responseDialog(undefined,['Error','Application is not available']);
-    errorTableContents('Application is not available');
-  });
-}
-
-function clearTableData(){
-  //console.log('clearTableData');
-  $('#TableDimmer').addClass('active');
-}
-
-function generateMenu(){ // build menu with accounts and regions
-  //console.log('generateMenu');
-  var inputfiltervalue='';
-  if (document.getElementById("TableFilter") != null && document.getElementById("TableFilter").value !=''){
-    inputfiltervalue = document.getElementById("TableFilter").value; //get the value of input filter in the menu bar
-  }
-  var menuitems='\
-  <div class="ui inverted top attached menu">\
-    <div class="ui simple dropdown item"><img src="/images/appicon.png"/>\
-      <div class="menu">\
-        <div class="item" onclick="refreshTable()"><i class="sync alternate icon"></i>Refresh table</div>\
-        <div class="item" onclick="displayScanStats()"><i class="info circle icon"></i>Last scheduled scan info</div>\
-        <div class="item" onclick="importexportDialog()"><i class="download icon"></i>Import/Export</div>\
-        <div class="item" onclick="settingsDialog()"><i class="settings icon"></i>Settings</div>\
-      </div>\
-    </div>\
-    <a class="item" id="rescan_button" onclick="scanDialog(false,\'subnet\')"><i class="globe icon"></i>Rescan network</a>\
-    <div class="right menu">\
-      <div class="item"><i class="filter icon"></i>&nbsp;<div class="ui transparent inverted input">&nbsp;<input id="TableFilter" type="text" placeholder="Filter..." onkeyup="filterTable()" onpaste="filterTable()" value="'+inputfiltervalue+'"></div></div>\
-      <a class="item" onclick="document.getElementById(\'TableFilter\').value=\'\';filterTable()"><i class="trash alternate outline icon"></i>Clear<br/>filter</a>\
-    </div>\
-  </div>'
-  document.getElementById('MainMenu').innerHTML=menuitems;
-  refreshTable();
-  checkNmapStatus();
-  checkStatus();// check if it is a first run
-  setInterval(checkNmapStatus,10000);
-}
-
-function checkStatus(){ // check if it was the first run of the app.
-  fetch("api/getsettings")
-  .catch((error)=>{})
-  .then(resp=>resp.json())
-  .then(settings=>{
-    //console.log('Check status: ', settings);
-    if (typeof(settings.firstrun)!='undefined' && settings.firstrun==1) {
-      //console.log ('first run');
-      setTimeout(function () { // delay before showing settings dialog
-        checkNmapStatus(function (state){
-          if (!state) settingsDialog(); //open settings dialog if nmap is not already running.
-        });
-      },500);
-    }
-  }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
-}
-
-function refreshTable(){ //refresh table data
-  //console.log("refreshTable");
-  clearTableData();
-  getTableData();
-}
-
-async function generateTable(tabledata) { // create instances table contents
-  //console.log("generateTable");
-  if (Object.keys(tabledata).length==0){
-    document.getElementById("TableContents").innerHTML ='<div class="ui inverted placeholder segment"><div class="ui inverted icon header"><i class="search icon"></i>There is no hosts information at this moment</div></div>';
-    setTimeout(function(){refreshTable();},10000);
-    $('#TableDimmer').removeClass('active');
-    return;
-  }
-  var out = '<table id="HostsTable" class="ui sortable inverted very compact selectable celled table">\
-  <thead><tr>\
-  <th class="default-sort filtrable one wide">IP Address</th>\
-  <th class="filtrable one wide">Detected host names</th>\
-  <th class="filtrable two wide">Custom name</th>\
-  <th class="filtrable one wide">MAC Address</th>\
-  <th class="no-sort filtrable five wide">Detected open ports</th>\
-  </tr>\
-  </thead><tbody id="hoststablebody">';
-  out += "</tbody></table>"
-  document.getElementById("TableContents").innerHTML = out;
-  
-  for(var i = 0; i < Object.keys(tabledata).length; i++) {
-    var mac=Object.keys(tabledata)[i];
-    if (mac==null) continue;
-    var host=tabledata[Object.keys(tabledata)[i]];
-    if (host==null) continue;
-    await updateTableRow(host);
-    //finally initiate automatic refresh
-    let ipaddr=host.ipaddr;
-    let macaddr=mac;
-    if (typeof (globalsetinterval[macaddr]) == 'number') {
-      clearTimeout(globalsetinterval[macaddr]);
-      delete globalsetinterval[macaddr];
-    };
-    globalsetinterval[macaddr]=setTimeout(function(){ requestUpdate((macaddr.toString()),(ipaddr.toString())); }, 60000-Math.floor(Math.random() * 2001));
-    setTimeout(function(){ requestUpdate(macaddr,ipaddr); },5100-Math.floor(Math.random() * 5001));
-    ////console.log(typeof(globalsetinterval[j]));
-    ////console.log(globalsetinterval[j]);
-  }
-  $('table').tablesort().data('tablesort').sort($("th.default-sort"));
-  filterTable();
-  $('#TableDimmer').removeClass('active');
-}
-
-async function updateTableRow(host,callback){
-  //console.log("updateTableRow");
-  //console.log(host);
-  if (host==null) return;
-  mac=host.mac;
-  tbody=document.getElementById("hoststablebody");
-  if (!document.getElementById(host.ipaddr)){
-    var tablerow=tbody.insertRow();
-    tablerow.setAttribute("class", "filtrabletr");
-    tablerow.id=host.ipaddr;
-  }
-  else {
-    tablerow=document.getElementById(host.ipaddr);
-  }
-  
-  var latencytext = 'Latency: '+parseFloat(host.latency).toFixed(1);
-  if (host.latency < 0) latencytext='Unreachable';
-  
-  var avail_color="red"; //default availability label color for unreachable hosts
-  if (host.latency>=0){
-    avail_color="blue";
-  }
-  if (host.latency>=10){
-    avail_color="green";
-  }
-  if (host.latency>=20){
-    avail_color="olive";
-  }
-  if (host.latency>=50){
-    avail_color="yellow";
-  }
-  if (host.latency>=100){
-    avail_color="orange";
-  }
-  var portslist=''; // generate list of ports
-  var portslistfilter='';
-  //console.log(host);
-  if (Object.keys(host.ports.tcp).length > 0 || Object.keys(host.ports.udp).length > 0){
-    var ports_tcp=[];
-    var ports_udp=[];
-    var ports_tcp_filter=[];
-    var ports_udp_filter=[];
-    for (var i=0;i<Object.keys(host.ports.tcp).length;i++){
-      const port=parseInt(Object.keys(host.ports.tcp)[i]);
-      const service=host.ports.tcp[port].name;
-      const description=host.ports.tcp[port].desc;
-      var proto='none'; //protocol handlers
-        if (port == 21){
-          proto='ftp';
+        var r = last.runstats;
+        html += '<div class="statgrid">' +
+            '<div><span>Started</span><b>' + esc(r.startstr || '—') + '</b></div>' +
+            '<div><span>Finished</span><b>' + esc(r.timestr || '—') + '</b></div>' +
+            '<div><span>Duration</span><b>' + esc(secondsToHms(r.elapsed)) + '</b></div>' +
+            '<div><span>Scan type</span><b>' + esc(last.scantype || 'portscan') + ' / ' + esc(last.scanscope || 'subnet') + '</b></div>' +
+            '<div><span>Hosts found</span><b>' + esc(r.hosts_found !== undefined ? r.hosts_found : (last.hosts || {}).up || 0) + '</b></div>' +
+            '<div><span>Hosts up (nmap)</span><b>' + esc((last.hosts || {}).up || 0) + '/' + esc((last.hosts || {}).total || 0) + '</b></div>' +
+            '</div>';
+        if (history.length > 1) {
+            var max = 0;
+            history.forEach(function (h) { max = Math.max(max, (h.runstats && h.runstats.hosts_found) || 0); });
+            max = max || 1;
+            html += '<div style="margin-top:16px;color:#8695ab;font-size:12px">Hosts found per scan (last ' + history.length + ')</div><div class="histbars">';
+            history.forEach(function (h) {
+                var v = (h.runstats && h.runstats.hosts_found) || 0;
+                html += '<div style="height:' + Math.max(4, Math.round(v / max * 100)) + '%" title="' + attr((h.runstats && h.runstats.startstr) || '') + ': ' + v + ' hosts"></div>';
+            });
+            html += '</div><div class="histlabel"><span>' + esc((history[0].runstats || {}).startstr || '') + '</span><span>' + esc((history[history.length - 1].runstats || {}).startstr || '') + '</span></div>';
         }
-        else if (port == 22){
-          proto='ssh';
+        if (r.args) {
+            html += '<div class="field" style="margin-top:16px"><label>nmap command</label><div class="mono" style="color:#8695ab;font-size:11.5px;word-break:break-all">' + esc(r.args) + '</div></div>';
         }
-        else if (port == 23){
-          proto='telnet';
-        }
-        else if (findinArray([80,1880,8008,8009,8080,8081,8082,8083,8084,8085,8086,8087,8088,8089,10080,10088,30450],port)>=0){
-          proto='http';
-        }
-        else if (findinArray([443,8006,8443,8444,9443,10443],port)>=0){
-          proto='https';
-        }
-        else if (findinArray([554,8554],port)>=0){
-          proto='rtsp';
-        }
-      if (proto !='none') ports_tcp.push('&nbsp;<span class="ui" data-tooltip="'+service+', '+description+'" data-variation="mini" data-inverted=""><a target="_blank" href="'+proto+'://'+host.ipaddr+':'+port+'">'+port+'</a></span>');
-      else ports_tcp.push('&nbsp;<span class="ui" data-tooltip="'+service+', '+description+'" data-variation="mini" data-inverted="">'+port+'</span>');
-      ports_tcp_filter.push(service+port+'tcp');
     }
-    for (var i=0;i<Object.keys(host.ports.udp).length;i++){
-      const port=Object.keys(host.ports.udp)[i];
-      const service=host.ports.udp[port].name;
-      const description=host.ports.udp[port].desc;
-      ports_udp.push('&nbsp;<span class="ui" data-tooltip="'+service+', '+description+'" data-variation="mini" data-inverted="">'+port+'</span>');
-      ports_udp_filter.push(service+port+'udp');
-    }
-    if (ports_tcp.length>0){
-      portslist+='TCP: '+ports_tcp.join(", ");
-      portslistfilter+=ports_tcp_filter.join(" ");
-    }
-    if (ports_udp.length>0){
-      portslist+='<br/>UDP: '+ports_udp.join(", ");
-      portslistfilter+=' '+ports_udp_filter.join(" ");
-    }
-  }
-  else {
-    portslist='No open ports found yet. Try more ports in scope or lower the speed.';
-  }
-  if (parseInt(host.scanning) == 1){
-    //vail_color="gray";
-    portslist='<div class="ui inline active inline loader"></div>&nbsp;&nbsp;&nbsp;Scanning is in progress';
-  }
-  //now generate main table
-  var out='<td data-sort-value="'+ip2int(host.ipaddr)+'" textvalue="'+host.ipaddr+'">'+host.ipaddr+'&nbsp;\
-  &nbsp;<span class="ui" data-tooltip="Copy" data-variation="mini" data-inverted=""><i class="ui copy outline icon link" onclick="setClipboard(\''+host.ipaddr+'\',this)"></i></span>\
-  </br><span class="ui" data-tooltip="Rescan" data-variation="mini" data-inverted=""><i class="ui sync alternate icon link" onclick="scanDialog(\''+mac+'\',\''+host.ipaddr+'\')"></i></span>\
-  &nbsp;<span class="ui" data-tooltip="'+latencytext+'" data-variation="mini" data-inverted=""><i class="ui heartbeat alternate icon link '+avail_color+'" onclick="requestUpdate(\''+mac+'\',\''+host.ipaddr+'\')"></i></span>\
-  &nbsp;<span class="ui" data-tooltip="Delete" data-variation="mini" data-inverted=""><i class="ui x icon link" onclick="confirmDelete(\''+mac+'\',\''+host.ipaddr+'\')"></i></span>\
-  </td>';
-
-  var detectednames=[];
-  if (typeof(host.netbiosname)!='undefined' && host.netbiosname !='') detectednames.push(host.netbiosname);
-  if (typeof(host.mdnsname)!='undefined' && host.mdnsname !='') detectednames.push(host.mdnsname);
-  if (typeof(host.mdnshostname)!='undefined' && host.mdnshostname !='') detectednames.push(host.mdnshostname);
-  detectednames=detectednames.concat(host.dnsnames);
-  var datasortnames = detectednames.join(' ');
-  if (datasortnames == ""){ datasortnames='zzzzzzzzzzzzzzzzzzzz'};
-  out+='<td data-sort-value="'+datasortnames+'">'+detectednames.join(', ')+'</td>';
-
-  var hostname = host.name ? host.name.toString().trim() : '';
-  var datasorthostname = hostname;
-  if (datasorthostname == ""){ datasorthostname='zzzzzzzzzzzzzzzzzzzz'};
-  out+='<td data-sort-value="'+datasorthostname+'" textvalue="'+hostname+'"><div class="ui inverted transparent input"><input placeholder="Noname" type="text" onkeyup="changeName(this,event,\''+mac+'\',this.value)" value="'+hostname+'"></div></td>';
-  var vendor = host.vendor ? host.vendor : '';
-  if (vendor.toLowerCase == 'unknown') vendor='';
-  var vendortext=''
-  if (vendor !='') vendortext='</br>Vendor: '+vendor;
-  out+='<td textvalue="'+mac+' '+vendor+'">'+mac+'&nbsp;<span class="ui" data-tooltip="Copy" data-variation="mini" data-inverted=""><i class="ui copy outline icon link" onclick="setClipboard(\''+mac+'\',this)"></i></span>'+vendortext+'</td>';
-  out+='<td textvalue=" '+portslistfilter+' ">'+portslist+'</td>';
-  tablerow.innerHTML = out;
-  if (typeof(callback)=='function'){ callback(host); }
+    html += '</div><div class="modal-actions"><button class="btn" data-action="modal-close">Close</button></div>';
+    openModal(html);
 }
 
-function checkNmapStatus(callback){ // check nmap running state
-  //console.log('checkNmapStatus');
-  fetch("api/getnmaprun").catch((error)=>{})
-  .then(response => response.json())
-  .then(data => {
-    if (data) {
-      if (data.msg=='ok'){
-        document.getElementById("rescan_button").innerHTML='<i class="globe icon"></i>Rescan network'
-        if (globalnmapstatus){
-          refreshTable();
-          globalnmapstatus=false;
-        }
-        if (typeof(callback)=='function'){ callback(false); }
-      }
-      else {
-        document.getElementById("rescan_button").innerHTML='<div class="ui active inline loader"></div>&nbsp;&nbsp;&nbsp;Scanning is in progress';
-        globalnmapstatus=true;
-        if (typeof(callback)=='function'){ callback(true); }
-      }
-    }
-    else {
-      document.getElementById("rescan_button").innerHTML='<i class="x icon"></i>App is unavailable';
-    }
-  })
-  .catch((error)=>{
-    //console.warn (error);
-    document.getElementById("rescan_button").innerHTML='<i class="x icon"></i>App is unavailable';
-  });
+function moreMenu() {
+    var html = '<div class="modal-head"><i class="ellipsis vertical icon"></i>More</div><div class="modal-body">' +
+        '<div style="display:flex;flex-direction:column;gap:8px">' +
+        '<button class="btn" data-action="scan-stats" style="justify-content:flex-start"><i class="chart bar icon"></i>Scan statistics</button>' +
+        '<button class="btn" data-action="import-export" style="justify-content:flex-start"><i class="exchange icon"></i>Import / export hosts</button>' +
+        '<button class="btn" data-action="settings" style="justify-content:flex-start"><i class="settings icon"></i>Settings</button>' +
+        '<button class="btn" data-action="about" style="justify-content:flex-start"><i class="info circle icon"></i>About</button>' +
+        '</div></div><div class="modal-actions"><button class="btn" data-action="modal-close">Close</button></div>';
+    openModal(html, 'small');
 }
 
-function changeName(elem,evt,mac,newname){
-  if (evt.key == 'Enter') {
-    //console.log('changeName');
-    ////console.log(mac,newname);
-    postData('api/setname',{'mac':mac,'newname':newname}).then (data => {
-      ////console.log(data);
-      if (typeof data.msg !='undefined'){
-        elem.parentElement.parentElement.setAttribute('textvalue',newname);
-        elem.blur();
-        ////console.log(data.msg);
-      }
-      else {
-        responseDialog(undefined,data.err);
-      }
+function aboutDialog() {
+    var st = S.status || {};
+    openModal('<div class="modal-head"><i class="info circle icon"></i>About homenetmon</div><div class="modal-body">' +
+        '<p style="color:#8695ab;line-height:1.6;margin-top:0">Home network scanner and monitor. Discovers devices with nmap ARP sweeps, ' +
+        'mDNS and the kernel neighbour table, then keeps track of their open ports and availability.</p>' +
+        '<div class="statgrid">' +
+        '<div><span>Version</span><b>' + esc(st.version || '?') + '</b></div>' +
+        '<div><span>nmap</span><b>' + esc(st.nmapversion || 'unknown') + '</b></div>' +
+        '<div><span>Subnet</span><b>' + esc(st.subnet || '?') + '</b></div>' +
+        '<div><span>Local IP</span><b>' + esc(st.localip || '?') + '</b></div>' +
+        '<div><span>Hosts</span><b>' + esc((st.hosts || {}).total || 0) + '</b></div>' +
+        '<div><span>Uptime</span><b>' + esc(secondsToHms(st.uptime)) + '</b></div>' +
+        '</div></div><div class="modal-actions"><button class="btn" data-action="modal-close">Close</button></div>');
+}
+
+/* ------------------------------------------------------------------ events */
+document.addEventListener('click', function (event) {
+    var el = event.target.closest('[data-action]');
+    if (!el) return;
+    var action = el.dataset.action;
+    var row = el.closest('tr');
+    var mac = el.dataset.mac || (row && row.dataset.mac);
+
+    switch (action) {
+        case 'sort': {
+            var key = el.dataset.key;
+            if (S.sort.key === key) S.sort.dir = -S.sort.dir;
+            else S.sort = { key: key, dir: 1 };
+            localStorage.setItem('hnm.sort', JSON.stringify(S.sort));
+            renderTable();
+            break;
+        }
+        case 'clear-filters':
+            S.search = '';
+            S.filter = 'all';
+            document.getElementById('searchInput').value = '';
+            document.getElementById('searchBox').classList.remove('has-value');
+            document.querySelectorAll('.chip').forEach(function (c) { c.classList.toggle('active', c.dataset.filter === 'all'); });
+            renderTable();
+            break;
+        case 'copy': copyText(el.dataset.value); break;
+        case 'ping': pingHost(mac); break;
+        case 'delete': deleteHost(mac, (S.hosts[mac] || {}).ipaddr || ''); break;
+        case 'scan-host': scanDialog(mac); break;
+        case 'scan-dialog': scanDialog(null); break;
+        case 'start-scan': {
+            var host = mac ? S.hosts[mac] : null;
+            var opts = {
+                speed: document.getElementById('scanSpeed').value,
+                ports: document.getElementById('scanPorts').value,
+                udpports: document.getElementById('scanUdp').value
+            };
+            var mode = host ? 'portscan' : S.scanDialogMode;
+            closeModal();
+            if (mode === 'discovery') { opts.ports = 0; opts.udpports = 0; runScan('subnet', 'discovery', opts); }
+            else runScan(host ? host.ipaddr : 'subnet', 'portscan', opts);
+            break;
+        }
+        case 'settings': settingsDialog(); break;
+        case 'save-settings': saveSettings(); break;
+        case 'import-export': importExportDialog(); break;
+        case 'export-json': download(JSON.stringify(S.hosts, null, 2), 'homenetmon_hosts_' + new Date().toISOString().slice(0, 10) + '.json', 'application/json'); break;
+        case 'export-csv': hostsCSV(); break;
+        case 'import-json': document.getElementById('importFile').click(); break;
+        case 'scan-stats': statsDialog(); break;
+        case 'about': aboutDialog(); break;
+        case 'modal-close': closeModal(); break;
+        case 'modal-confirm': {
+            var fn = window.__hnmConfirm;
+            window.__hnmConfirm = null;
+            closeModal();
+            if (fn) fn();
+            break;
+        }
+    }
+});
+
+document.addEventListener('change', function (event) {
+    if (event.target.classList.contains('nameinput')) {
+        saveName(event.target);
+    }
+});
+
+document.addEventListener('keydown', function (event) {
+    var input = event.target;
+    if (!input.classList || !input.classList.contains('nameinput')) {
+        if (event.key === '/' && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') {
+            event.preventDefault();
+            document.getElementById('searchInput').focus();
+        }
+        return;
+    }
+    if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
+    if (event.key === 'Escape') { input.value = input.dataset.original; input.blur(); }
+});
+
+document.addEventListener('focusin', function (event) {
+    if (event.target.classList && event.target.classList.contains('nameinput')) S.editing = true;
+});
+
+document.addEventListener('focusout', function (event) {
+    if (event.target.classList && event.target.classList.contains('nameinput')) {
+        S.editing = false;
+        if (S.pendingRender) {
+            S.pendingRender = false;
+            setTimeout(function () { if (!S.editing) render(); }, 150);
+        }
+    }
+});
+
+document.getElementById('scanBtn').addEventListener('click', function () {
+    if (S.scanning) abortScan();
+    else scanDialog(null);
+});
+document.getElementById('abortBtn').addEventListener('click', abortScan);
+document.getElementById('refreshBtn').addEventListener('click', async function () {
+    await loadStatus();
+    await loadHosts();
+    toast('Refreshed');
+});
+document.getElementById('moreBtn').addEventListener('click', moreMenu);
+
+document.getElementById('searchInput').addEventListener('input', function () {
+    S.search = this.value;
+    document.getElementById('searchBox').classList.toggle('has-value', this.value !== '');
+    renderTable();
+});
+document.getElementById('searchClear').addEventListener('click', function () {
+    var input = document.getElementById('searchInput');
+    input.value = '';
+    S.search = '';
+    document.getElementById('searchBox').classList.remove('has-value');
+    renderTable();
+    input.focus();
+});
+
+document.querySelectorAll('#filterChips .chip').forEach(function (chip) {
+    if (chip.dataset.filter === S.filter) chip.classList.add('active');
+    else chip.classList.remove('active');
+    chip.addEventListener('click', function () {
+        S.filter = chip.dataset.filter;
+        localStorage.setItem('hnm.filter', S.filter);
+        document.querySelectorAll('#filterChips .chip').forEach(function (c) { c.classList.toggle('active', c === chip); });
+        renderTable();
     });
-  }
-}
+});
 
-async function postData(url = '', data = {}) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(data)
-  });
-  return response.json();
-}
-
-function requestUpdate(macaddr,ipaddr){
-  //console.log('requestUpdate');
-  if (typeof (globalsetinterval[macaddr]) == 'number') {
-    clearTimeout(globalsetinterval[macaddr]);
-    delete globalsetinterval[macaddr];
-  };
-  document.getElementById(ipaddr).getElementsByClassName("ui heartbeat alternate icon link")[0].className="ui heartbeat alternate icon link gray";
-  //console.log(macaddr,ipaddr);
-  fetch("api/gethost?address="+macaddr)
-  .catch((error)=>{})
-  .then(resp=>resp.json()).then(data=>{
-    updateTableRow(data);
-    globalsetinterval[macaddr]=setTimeout(function(){ requestUpdate((macaddr.toString()),(ipaddr.toString())); }, 60000-Math.floor(Math.random() * 2001));
-  })
-  .catch((error)=>{});
-}
-
-function confirmAbortScan(){
-  //console.log('confirmDelete');
-  confirmDialog("Abort scanning","Are you sure you want to abort current scan process?","requestRescan(null,'abort')");
-}
-
-function confirmDelete(macaddr,ipaddr){
-  //console.log('confirmDelete');
-  confirmDialog("Delete "+macaddr,"Are you sure you want to delete this host?","requestDelete('"+macaddr+"','"+ipaddr+"')");
-}
-
-function requestDelete(macaddr,ipaddr){
-  //console.log('requestDelete');
-  macaddr=macaddr.trim();
-  ipaddr=ipaddr.trim();
-  ////console.log([macaddr,ipaddr]);
-  postData('api/deletehost',{'mac':macaddr,'ip':ipaddr}).then (data => {
-    ////console.log(data);
-    if (typeof(data.msg) !='undefined'){
-      if (typeof (globalsetinterval[macaddr]) == 'number') {
-        clearTimeout(globalsetinterval[macaddr]);
-        delete globalsetinterval[macaddr];
-      };
-      ////console.log(data.msg);
-      document.getElementById(ipaddr).remove();
+/* ------------------------------------------------------------------ polling */
+async function poll() {
+    await loadStatus();
+    var interval = ((S.status && S.status.monitorinterval) || 0) * 1000;
+    if (!S.scanning && interval > 0 && document.visibilityState === 'visible') {
+        if (Date.now() - S.lastSweep >= interval) {
+            S.lastSweep = Date.now();
+            try {
+                var res = await post('/api/pingall', {});
+                if (!res.err) await loadHosts();
+            } catch (e) { /* ignore transient errors */ }
+        }
+        // status counters can change without a full sweep (hosts ageing out)
+        var sig = signature();
+        if (sig !== S.dataSignature) await loadHosts();
     }
-    else {
-      responseDialog(undefined,data.err);
+    if (S.scanning) {
+        var sig2 = signature();
+        if (sig2 !== S.dataSignature) await loadHosts();
     }
-  }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
 }
 
-function requestRescan(macaddr,ipaddr,options){
-  //console.log('requestRescan');
-  if (ipaddr !='subnet' && ipaddr !='abort'){
-    document.getElementById(ipaddr).children[4].innerHTML='<div class="ui inline active inline loader"></div>&nbsp;&nbsp;&nbsp;Scanning is in progress'
-    if (typeof (globalsetinterval[macaddr]) == 'number') {
-      clearTimeout(globalsetinterval[macaddr]);
-      delete globalsetinterval[macaddr];
+/* ------------------------------------------------------------------ boot */
+async function boot() {
+    await loadSettings();
+    await loadStatus();
+    await loadHosts();
+    S.booted = true;
+    var loop = async function () {
+        var wait = 5000;
+        try {
+            if (document.visibilityState === 'visible') {
+                await poll();
+                wait = S.scanning ? 1500 : 5000; // follow a running scan closely
+            }
+        } catch (error) { /* keep the loop alive */ }
+        setTimeout(loop, wait);
     };
-  }
-  document.getElementById("rescan_button").innerHTML='<div class="ui inline active inline loader"></div>&nbsp;&nbsp;&nbsp;Scanning is in progress';
-  ////console.log(mac,name);
-  
-  postData('api/netscan',{'ip':ipaddr,'options':options}).then (data => {
-    ////console.log(data);
-    if (typeof(data.msg) !='undefined'){
-      //console.log(data.msg)
-      if (ipaddr =='subnet' || ipaddr =='abort') {
-        if (typeof(macaddr)=='string') refreshTable();
-        else checkNmapStatus();
-        responseDialog(data.msg,undefined);
-      }
+    setTimeout(loop, 3000);
+    // keep relative timestamps honest
+    setInterval(function () { if (!S.editing && !document.querySelector('.ui.modal.active')) renderTable(); }, 30000);
+    if (S.settings && Number(S.settings.firstrun) === 1) {
+        setTimeout(function () { if (!S.scanning) settingsDialog(); }, 400);
     }
-    else {
-      responseDialog(undefined,data.err);
-      if (ipaddr !='subnet') requestUpdate(macaddr,ipaddr);
-      return;
-    }
-  }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);console.warn(error);});
-  if (ipaddr !='subnet' && ipaddr !='abort') {
-    globalsetinterval[macaddr]=setTimeout(function(){ requestUpdate((macaddr.toString()),(ipaddr.toString())); }, 1000);
-  }
 }
 
-function confirmDialog(title,question,funct){ // confirmation dialog
-    document.getElementById('modal_contents').setAttribute("class", "ui mini modal");
-    document.getElementById('modal_contents').setAttribute("style", "");
-    document.getElementById('modal_contents').innerHTML='\
-        <div class="ui header">'+title+'</div>\
-        <div class="content">'+question+'</div>\
-        <div class="ui actions">\
-          <div class="ui green approve button" onclick="'+funct+'">Yes</div>\
-          <div class="ui red cancel button" onclick="$(\'.ui.mini.modal\').modal(\'hide\');" >Cancel</div>\
-        </div>';
-    $('.ui.mini.modal').modal('setting', 'closable', true);
-    $('.ui.mini.modal').modal('show');
-}
+document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && S.booted) poll();
+});
 
-function responseDialog(message,error){ // response and error dialog
-  document.getElementById('modal_contents').setAttribute("class", "ui mini modal");
-  document.getElementById('modal_contents').setAttribute("style", "");
-  if (typeof error !== 'undefined') {
-    document.getElementById('modal_contents').innerHTML='\
-    <h2 class="ui header"><i class="exclamation triangle icon"></i>'+error[0]+'</h2><div class="content">'+error[1]+'</div>\
-    <div class="ui actions">\
-      <div class="ui green approve button">OK</div>\
-    </div>';
-  } else if (typeof message !== 'undefined') {
-    document.getElementById('modal_contents').innerHTML='\
-    <h2 class="ui header"><i class="thumbs up icon"></i>'+message[0]+'</h2><div class="content">'+message[1]+'</div>\
-    <div class="ui actions">\
-      <div class="ui green approve button" onclick="$(\'.ui.mini.modal\').modal(\'hide\');">OK</div>\
-    </div>';
-  } // onclick="$(\'.ui.mini.modal\').modal(\'hide\');"
-  $('.ui.mini.modal').modal('setting', 'closable', true);
-  $('.ui.mini.modal').modal('show');
-}
-
-function displayScanStats(){ // show last scan stats
-  document.getElementById('modal_contents').setAttribute("class", "ui large modal");
-  document.getElementById('modal_contents').setAttribute("style", "background-color:#4d4d4d; color:#f2f2f2");
-  fetch("api/getlastscan")
-    .catch((error)=>{})
-    .then(resp=>resp.json())
-    .then(scanstats=>{
-      var contents='<div class="header" style="background-color:#4d4d4d; color:#f2f2f2">Last full network scan information</div>\
-        <table class="ui inverted very compact celled table">\
-        <tr><td>Scan started</td><td>'+scanstats.runstats.startstr+'</td></tr>\
-        <tr><td>Scan finished</td><td>'+scanstats.runstats.timestr+'</td></tr>\
-        <tr><td>Time elapsed</td><td>'+secondsToHms(scanstats.runstats.elapsed)+'</td></tr>\
-        <tr><td>Hosts scanned</td><td>'+scanstats.hosts.total+'</td></tr>\
-        <tr><td>Hosts online</td><td>'+scanstats.hosts.up+'</td></tr>\
-        <tr><td>Nmap command line</td><td>'+scanstats.runstats.args+'</td></tr>\
-        </table>\
-        <div class="actions" style="background-color:#4d4d4d; color:#f2f2f2">\
-            <div class="ui black cancel right button" onclick="$(\'.ui.large.modal\').modal(\'hide\');">Close</div>\
-        </div>';
-      document.getElementById('modal_contents').innerHTML=contents;
-    }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
-  document.getElementById('modal_contents').innerHTML=activedimmer+'</br><div class="actions"><div class="ui black cancel right button" onclick="$(\'.ui.large.modal\').modal(\'hide\');">Close</div></div>;';
-  $('.ui.large.modal').modal('setting', 'closable', true);
-  $('.ui.large.modal').modal('show');
-}
-
-function settingsDialog(){ // show settings dialog
-  document.getElementById('modal_contents').setAttribute("class", "ui tiny modal");
-  document.getElementById('modal_contents').setAttribute("style", "background-color:#4d4d4d; color:#f2f2f2");
-  fetch("api/getsettings")
-    .catch((error)=>{})
-    .then(resp=>resp.json())
-    .then(settings=>{
-      //console.log(settings);
-      var netmask=settings.netmask ? settings.netmask : '24';
-      var subnet=settings.subnet ? settings.subnet+'/'+netmask : '192.168.1.0/'+netmask;
-      var speed=settings.speed ? settings.speed : 5;
-      var ports=settings.ports ? settings.ports : '1000';
-      var cronexpr=settings.cronexpr ? settings.cronexpr : '0 3 * * *';
-      var cronenable=settings.cronenable ? settings.cronenable : false;
-      var subnets=settings.localsubnet ? settings.localsubnet : ['192.168.1.0/24'];
-      var contents='<div class="ui header" style="background-color:#4d4d4d; color:#f2f2f2"><i class="settings icon"></i>&nbsp;Settings</div>\
-        <div class="content" style="background-color:#4d4d4d; color:#f2f2f2">\
-          <form class="ui form segment" action="/api/savesettings" method="post" style="background-color:#4d4d4d; color:#f2f2f2">\
-          <h4 class="ui dividing header" style="color:#f2f2f2">Network settings</h4>\
-            <div class="two fields">\
-              <div class="field">\
-                <label style="color:#f2f2f2">Subnet address</label>\
-                <select class="ui fluid dropdown" id="input_subnet" name="subnet" onchange="document.getElementById(\'input_netmask\').value = document.getElementById(\'input_subnet\').value.split(\'/\')[1]">';
-      for (var i=0;i<subnets.length;i++){
-        contents+='<option value="'+subnets[i]+'">'+subnets[i].split("/")[0]+'</option>';
-      }
-      contents+='</select>\
-              </div>\
-              <div class="field">\
-                <label style="color:#f2f2f2">Netmask</label>\
-                <input type="text" id="input_netmask" placeholder="24" name="netmask">\
-              </div>\
-            </div>\
-            <h4 class="ui dividing header" style="color:#f2f2f2">Scheduled scan settings</h4>\
-            <div class="field">\
-                <div class="field">\
-                  <label style="color:#f2f2f2">Scheduled scan time</label>\
-                  <input type="text" id="input_cron" placeholder="0 0 * * *" name="cronexpr">\
-                  <label style="color:#f2f2f2">(Cron expression: minute hour day month weekday)</label>\
-                </div>\
-            </div>\
-            <div class="two fields">\
-                <div class="field">\
-                <label style="color:#f2f2f2">Scan speed</label>\
-                <select class="ui fluid dropdown" id="select_speed" name="speed">\
-                  <option value="5">Fast (may skip ports)</option>\
-                  <option value="4">Normal (might skip ports)</option>\
-                  <option value="3">Slow (thorough)</option>\
-                </select>\
-                </div>\
-                <div class="field">\
-                <label style="color:#f2f2f2">Number of ports</label>\
-                <select class="ui fluid dropdown" id="select_ports" name="ports">\
-                  <option value="10">top 10 ports (fastest)</option>\
-                  <option value="100">top 100 ports (fastest)</option>\
-                  <option value="1000">top 1000 ports (fast)</option>\
-                  <option value="1500">top 1500 ports (moderate)</option>\
-                  <option value="2000">top 2000 ports (slower)</option>\
-                  <option value="5000">top 5000 ports (slow)</option>\
-                  <option value="10000">top 10000 ports (very slow)</option>\
-                  <option value="65534">All popular ports (insanely slow)</option>\
-                  <option value="65535">All 65535 ports (insanely slow)</option>\
-                </select>\
-                </div>\
-            </div>\
-            <div class="field">\
-              <div class="field">\
-              <div class="ui toggle checkbox">\
-                <input type="checkbox" tabindex="0" id="checkbox_cron" checked=true name="cronenable">\
-                <label style="color:#f2f2f2 !important">Enable scheduled scan</label>\
-              </div>\
-              </div>\
-            </div>';
-      //console.log(settings.firstrun);
-      if (typeof(settings.firstrun)!='undefined' && settings.firstrun==1) contents+='<input type="checkbox" hidden checked=true name="firstrun">'
-      contents+='</form>\
-        </div>\
-        <div class="ui actions"  style="background-color:#4d4d4d; color:#f2f2f2">\
-          <div class="ui green approve button" onclick="submitForm()">Apply</div>\
-          <div class="ui red cancel button" onclick="$(\'.ui.tiny.modal\').modal(\'hide\');">Cancel</div>\
-        </div>';
-      document.getElementById('modal_contents').innerHTML=contents;
-      activateSettingsForm();
-      document.getElementById('input_subnet').value=subnet;
-      document.getElementById('input_netmask').value=netmask;
-      document.getElementById('select_speed').value=speed;
-      document.getElementById('select_ports').value=ports;
-      document.getElementById('input_cron').value=cronexpr;
-      document.getElementById('checkbox_cron').checked=cronenable;
-    }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
-  document.getElementById('modal_contents').innerHTML=activedimmer+'</br><div class="actions"><div class="ui red cancel right button onclick="$(\'.ui.tiny.modal\').modal(\'hide\');"">Close</div></div>;';
-  $('.ui.tiny.modal').modal('setting', 'closable', false);
-  $('.ui.tiny.modal').modal('show');
-}
-function activateSettingsForm() {
-    //console.warn('activateForm');
-    $('.ui.form').form({
-    on: 'blur',
-    inline: true,
-    fields: {
-      cronexpr:{
-        identifier: 'cronexpr',
-        rules: [{
-          type: 'regExp',
-          value: /^((((\d+,)+\d+|(\d+(\/|-)\d+)|\d+|\*) ?){5})$/,
-          prompt: 'Please enter a valid cron expression'
-        }]
-      },
-      netmask:{
-        identifier: 'netmask',
-        rules: [{
-          type: 'regExp',
-          value: /(^([8-9]|0[8-9]|[1-2][0-9]|3[0-2])$)|(^(((255\.){3}(255|254|252|248|240|224|192|128|0+))|((255\.){2}(255|254|252|248|240|224|192|128|0+)\.0)|((255\.)(255|254|252|248|240|224|192|128|0+)(\.0+){2})|((255|254|252|248|240|224|192|128|0+)(\.0+){3}))$)/,
-          prompt: 'Please enter a valid netmask'
-        }]
-      }
-    }
-    });
-}
-
-function submitForm(){
-  //console.log('submitForm');
-  $('.ui.form.segment').form('submit');
-}
-
-function loadHostsJSON(elem){
-  var file=elem.files[0];
-  var reader = new FileReader();
-  reader.readAsText(file,'UTF-8');
-  reader.onload = readerEvent => {
-    var content = JSON.parse(readerEvent.target.result);
-    postData('api/importhostsjson',content).then (data => {
-      $('.ui.tiny.modal').modal('hide');
-      if (typeof data.msg !='undefined'){
-        refreshTable();
-        responseDialog(data.msg,undefined);
-      }
-      else if (typeof data.err !='undefined'){
-        responseDialog(undefined,data.err);
-      }
-      else {
-        responseDialog(undefined,["Error","Error importing hosts file"]);
-      }
-    })
-    .catch((error)=>{responseDialog(undefined,["Error","Error importing hosts file</br>"+error]);});
-  }
-}
-
-function importexportDialog(){ // show import/export dialog
-  document.getElementById('modal_contents').setAttribute("class", "ui tiny modal");
-  document.getElementById('modal_contents').setAttribute("style", "background-color:#4d4d4d; color:#f2f2f2");
-  var contents='\
-  <div class="ui header" style="background-color:#4d4d4d; color:#f2f2f2"><i class="download icon"></i>&nbsp;Import/Export</div>\
-    <div class="content" style="background-color:#4d4d4d; color:#f2f2f2">\
-      Export hosts data as:&nbsp;&nbsp;\
-      <div class="ui button" onclick="saveHostsJSON()">JSON</div>\
-      <div class="ui button" onclick="saveHostsCSV()">CSV</div>\
-      </br>\
-      <input type="file" id="input-file" name="input-file" accept=".json,text/json" onchange="loadHostsJSON(this)" style="display: none" />\
-      </br>\
-      Import hosts data as:&nbsp;&nbsp;\
-      <div class="ui button" onclick="getElementById(\'input-file\').click()">JSON</div>\
-    </div>\
-    <div class="ui actions"  style="background-color:#4d4d4d; color:#f2f2f2">\
-      <div class="ui grey cancel button" onclick="$(\'.ui.tiny.modal\').modal(\'hide\');">Close</div>\
-    </div>';
-  document.getElementById('modal_contents').innerHTML=contents;
-  //activateSettingsForm();
-  $('.ui.tiny.modal').modal('setting', 'closable', true);
-  $('.ui.tiny.modal').modal('show');
-}
-function saveHostsJSON(){ 
-  //console.log('saveHostsJSON');
-  fetch("api/gethosts").catch((error)=>{})
-  .then(response => response.json())
-  .then(data => {
-    download(JSON.stringify(data,null,2),'hosts_'+ new Date().toLocaleDateString() +'.json','text/json');
-  }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
-}
-function saveHostsCSV(){
-  //console.log('saveHostsJSON');
-  fetch("api/gethosts").catch((error)=>{})
-  .then(response => response.json())
-  .then(data => {
-    download(convertHostsCSV(data),'hosts_'+ new Date().toLocaleDateString() +'.csv','text/csv');
-  }).catch((error)=>{responseDialog(undefined,['Error','Application is not available']);});
-}
-function convertHostsCSV(hosts){
-  var csv='"IP Address","Latency","DNS Names","Detected Names","Custom name","MAC Address","Vendor","Ports TCP","Ports UDP"\r\n'
-  for(var i = 0; i < Object.keys(hosts).length; i++) {
-    const host=hosts[Object.keys(hosts)[i]];
-    var ports_tcp=[];
-    var ports_udp=[];
-    for (var j=0;j<Object.keys(host.ports.tcp).length;j++){
-      const port=Object.keys(host.ports.tcp)[j];
-      ports_tcp.push(port);
-    }
-    for (var j=0;j<Object.keys(host.ports.udp).length;j++){
-      const port=Object.keys(host.ports.udp)[j];
-      ports_udp.push(port);
-    }
-    //console.log(ports_tcp);
-    var alldnsnames=host.dnsnames.push(host.mdnshostname);
-    var detectednames=[host.netbiosname,host.mdnsname];
-    csv+='"'+[host.ipaddr,host.latency,alldnsnames.join(','),detectednames.join(','),host.name,host.mac,host.vendor,ports_tcp.join(','),ports_udp.join(',')].join('","')+'"\r\n';
-  }
-  return csv;
-}
-
-function scanDialog(macaddr,ipaddr){
-  checkNmapStatus(function (status){
-    if (status) {
-      confirmAbortScan();
-      return;
-    }
-    else {
-      showScanDialog(macaddr,ipaddr);
-      return;
-    }
-  })
-}
-
-function showScanDialog(macaddr,ipaddr){ // show scan settings dialog
-  document.getElementById('modal_contents').setAttribute("class", "ui tiny modal");
-  document.getElementById('modal_contents').setAttribute("style", "background-color:#4d4d4d; color:#f2f2f2");
-  var speed=getCookie('scanspeed') ? getCookie('scanspeed') : '5';
-  var ports=getCookie('scanports') ? getCookie('scanports') : '1000';
-  if (ipaddr=='subnet') {
-    speed=getCookie('scanspeedsub') ? getCookie('scanspeedsub') : '5';
-    ports=getCookie('scanportssub') ? getCookie('scanportssub') : '1000';
-  }
-  var contents='<div class="ui header" style="background-color:#4d4d4d; color:#f2f2f2"><i class="sync alternate icon"></i>&nbsp;Scan '+ipaddr+'</div>\
-    <div class="content" style="background-color:#4d4d4d; color:#f2f2f2">\
-      <form class="ui form segment" style="background-color:#4d4d4d; color:#f2f2f2">\
-        <input type="text" id="input_ipaddr" hidden disabled value="'+ipaddr+'" name="ipaddr">\
-        <input type="text" id="input_macaddr" hidden disabled value="'+macaddr+'" name="macaddr">\
-        <div class="two fields">\
-            <div class="field">\
-            <label style="color:#f2f2f2">Scan speed</label>\
-            <select class="ui fluid dropdown" id="select_speed" name="speed">\
-              <option value="5">Fast (may skip ports)</option>\
-              <option value="4">Normal (might skip ports)</option>\
-              <option value="3">Slow (thorough)</option>\
-            </select>\
-            </div>\
-            <div class="field">\
-            <label style="color:#f2f2f2">Number of ports</label>\
-            <select class="ui fluid dropdown" id="select_ports" name="ports">'
-  if (ipaddr=='subnet') contents+='<option value="0">Quick network swipe with top 10 port scan</option>'
-  contents+=' <option value="10">top 10 ports (fastest)</option>\
-              <option value="100">top 100 ports (fastest)</option>\
-              <option value="1000">top 1000 ports (fast)</option>\
-              <option value="1500">top 1500 ports (moderate)</option>\
-              <option value="2000">top 2000 ports (slower)</option>\
-              <option value="5000">top 5000 ports (slow)</option>\
-              <option value="10000">top 10000 ports (very slow)</option>\
-              <option value="65534">All popular ports (insanely slow)</option>\
-              <option value="65535">All 65535 ports (insanely slow)</option>\
-            </select>\
-            </div>\
-        </div>\
-      </form>\
-    </div>\
-    <div class="ui actions" style="background-color:#4d4d4d; color:#f2f2f2">\
-      <div class="ui green approve button" onclick="submitScanForm()">Scan</div>\
-      <div class="ui red cancel button" onclick="$(\'.ui.tiny.modal\').modal(\'hide\');">Cancel</div>\
-    </div>';
-  document.getElementById('modal_contents').innerHTML=contents;
-  document.getElementById('select_speed').value=speed;
-  document.getElementById('select_ports').value=ports;
-  $('.ui.tiny.modal').modal('setting', 'closable', true);
-  $('.ui.tiny.modal').modal('show');
-  return;
-}
-
-function submitScanForm() {
-  $('.ui.tiny.modal').modal('hide');
-  var speed = document.getElementById('select_speed').value;
-  var ports = document.getElementById('select_ports').value;
-  var ipaddr = document.getElementById('input_ipaddr').value;
-  var macaddr = document.getElementById('input_macaddr').value;
-  if (ipaddr == 'subnet') {
-    setCookie('scanportssub',ports,31557600000);
-    setCookie('scanspeedsub',speed,31557600000);
-  }
-  else {
-    setCookie('scanports',ports,31557600000);
-    setCookie('scanspeed',speed,31557600000);
-  }
-  //console.log(macaddr,ipaddr,{'speed':speed,'ports':ports});
-  requestRescan(macaddr,ipaddr,{'speed':speed,'ports':ports});
-}
-
-function appInit() { // main app that is called from the html page to initialize the frontend app
-  //console.log('appInit');
-  generateMenu();
-}
+boot();

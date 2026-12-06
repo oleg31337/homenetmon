@@ -145,6 +145,8 @@ volumes:
 ```
 
 ## Scanning notes
+ * The scan dialog remembers the last speed / port counts / `-sV` choice per subnet in the browser (localStorage), so a repeated full scan does not have to be re-entered.
+ * Click the "Last scan" text in the toolbar to see what nmap was actually told to do: the exact command line, the requested port counts, hosts up, the number of port probes, the runtime and nmap's exit code. A failed scan is reported in a red bar with nmap's own error message.
  * Discovery (`-sn -PR`) plus `/proc/net/arp` needs only ARP, so it also finds devices that filter ICMP. Sleeping devices make a sweep take anywhere between ~4 and ~20 seconds.
  * Full port scans write results as hosts come in, so the table fills while the scan runs and an aborted scan keeps what it already found.
  * Devices that block ARP replies and mDNS cannot be discovered at all — that is a property of the network, not of this app.

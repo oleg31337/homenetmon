@@ -191,6 +191,11 @@ class hostDB {
             const data = {};
             for (const [field, value] of Object.entries(host)) {
                 if (typeof value === 'undefined' || value === null) continue;
+                // 'scanning' is a UI flag owned by the app (set when a scan starts,
+                // cleared when it ends). Scan results always carry scanning=0, so
+                // writing them here would clear the progress indicator the moment
+                // nmap reports its first host.
+                if (field === 'scanning') continue;
                 if (field === 'ports' || field === 'dnsnames' || field === 'tags') {
                     data[field] = JSON.stringify(value);
                 } else if (field === 'scanning' || field === 'online' || field === 'archived') {
@@ -200,8 +205,8 @@ class hostDB {
                 }
             }
             data.mac = mac; //make sure the mac address matches
-            if (typeof data.scanning === 'undefined') data.scanning = '0';
             if (!previous) {
+                data.scanning = '0';
                 data.firstseen = String(Date.now());
                 data.online = '1';
                 if (typeof data.ports === 'undefined') data.ports = '{"tcp":{},"udp":{}}';

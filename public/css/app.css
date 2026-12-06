@@ -269,6 +269,8 @@ tr:hover .rowactions { opacity: 1; }
     max-height: 86vh;
     display: flex; flex-direction: column;
 }
+.ui.modal.wide { width: 760px !important; max-width: 94vw; }
+.ui.modal.small { width: 440px !important; max-width: 92vw; }
 .ui.dimmer { background-color: rgba(3,6,11,.72) !important; }
 .modal-head { padding: 18px 22px 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
 .modal-body { padding: 14px 22px 4px; overflow-y: auto; }
@@ -437,3 +439,29 @@ tr.selected { background: #14243a !important; }
 .loginbox button { width: 100%; justify-content: center; padding: 10px; }
 .loginerror { color: #ff9b9b; font-size: 12.5px; margin-top: 12px; min-height: 16px; }
 
+
+/* ------------------------------------------------- scan progress per host */
+table.hosts tbody tr.scanning td { background: rgba(79, 155, 255, .07); }
+table.hosts tbody tr.scanning td:first-child { box-shadow: inset 3px 0 0 #4f9bff; }
+.namerow .scanning-tag { margin-left: 8px; white-space: nowrap; }
+.scanbanner.failed { background: #2a1620; border-bottom-color: #6d2436; color: #ffc2cf; }
+.scanbanner.failed i.icon { color: #f87171; }
+
+/* --------------------------------------------------------- scan details */
+.lastscan { cursor: pointer; }
+.lastscan:hover { color: #cddff5; }
+pre.cmd {
+    margin: 0;
+    padding: 10px 12px;
+    background: #0d1622;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: #9fd0ff;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 220px;
+    overflow: auto;
+}

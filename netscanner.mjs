@@ -43,6 +43,11 @@ class netScanner {
     #neighCache = null; // memoised IPv6 neighbour table
     lastscan = null;
     lastsweep = 0;
+    // what the last nmap invocation actually looked like. The web UI shows this
+    // so it is possible to check that the dialog parameters reached nmap.
+    lastcommand = '';
+    lastparams = null;
+    lastrun = { command: '', role: '', code: null, stderr: '', started: 0, finished: 0 };
     localip = [];
     localmac = [];
     localsubnet = [];
@@ -273,6 +278,11 @@ class netScanner {
             if (role === 'scan') this.#nmapruntime = child;
             else this.#sweepRuntime = child;
 
+            const run = { command: [command].concat(args).join(' '), role: role, code: null, stderr: '', started: Date.now(), finished: 0 };
+            // keep the last scan and the last sweep apart: the UI reports on scans
+            if (role === 'scan') this.lastrun = run;
+            else this.lastsweeprun = run;
+
             let stdout = '';
             let buffer = '';
             let stderr = '';
@@ -321,6 +331,7 @@ class netScanner {
 
             child.stderr.on('data', (data) => {
                 stderr += data;
+                run.stderr = stderr.slice(-800);
                 logger.debug('nmap: ' + data.toString().trim());
             });
 
@@ -330,6 +341,8 @@ class netScanner {
             });
 
             child.on('exit', async (code) => {
+                run.code = code;
+                run.finished = Date.now();
                 // let pending fragments finish, but never stall the scan on a
                 // slow/failed database write
                 await Promise.race([streaming.catch(() => { }), new Promise((resolve) => setTimeout(resolve, 5000))]);
@@ -402,7 +415,12 @@ class netScanner {
             type = 'portscan';
             nmapcmd = options.get('NMAP_CMD_SCAN') + ' -T' + opts.speed;
             const portarg = this.buildPortArgument(opts.ports, opts.udpports);
-            if (portarg) nmapcmd += ' ' + portarg;
+            if (!portarg) {
+                // a port scan without a port list silently scans nothing and the
+                // scan looks like it finished in a second: fail loudly instead
+                throw new Error('portScan: unable to build a port list for ' + opts.ports + ' TCP ports');
+            }
+            nmapcmd += ' ' + portarg;
             if (parseInt(opts.udpports, 10) <= 0) nmapcmd = nmapcmd.replace(/\s-sU\b/g, '');
             if (String(opts.servicedetect) === '1' || opts.servicedetect === true) nmapcmd += ' -sV --version-light';
             if (typeof (ipaddr) != 'undefined' && ipaddr == 'subnet') { //full subnet scan
@@ -416,6 +434,15 @@ class netScanner {
         if (typeof (ipaddr) == 'undefined' || !utils.validateIP(ipaddr)) {
             throw new Error(`portScan: IP address ${ipaddr} is not defined or valid`);
         }
+
+        this.lastparams = {
+            type: type,
+            speed: parseInt(opts.speed, 10),
+            ports: parseInt(opts.ports, 10),
+            udpports: parseInt(opts.udpports, 10),
+            servicedetect: String(opts.servicedetect) === '1' || opts.servicedetect === true ? 1 : 0
+        };
+        this.lastcommand = nmapcmd + ' ' + ipaddr;
 
         const mdnsPromise = this.mdnsScan(4000).catch((error) => {
             logger.debug('portScan: mdns scan failed', error.message || error);
@@ -441,6 +468,11 @@ class netScanner {
         nmapout.mdnshosts = mdnshosts || {};
         nmapout.arp = this.readArpTable();
         const parsedhosts = this.#parseScanResults(nmapout);
+        // keep what was requested together with the result, so the UI can show a
+        // coherent "scan details" for the last completed scan later on
+        parsedhosts.stats.params = Object.assign({}, this.lastparams);
+        parsedhosts.stats.command = this.lastcommand;
+        parsedhosts.stats.nmapexit = this.lastrun && this.lastrun.role === 'scan' ? this.lastrun.code : null;
         this.lastscan = JSON.parse(JSON.stringify(parsedhosts.stats));
         logger.log(`portScan: scanning of ${ipaddr} is complete, ${Object.keys(parsedhosts.hosts).length} hosts found`);
         return parsedhosts;

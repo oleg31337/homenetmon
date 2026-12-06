@@ -231,9 +231,29 @@ app.get('/api/status', async (req, res) => {
     const now = Date.now();
     const active = list.filter(h => !h.archived);
     const online = active.filter(h => h.online && now - (h.lastseen || 0) < limit).length;
+    // what nmap was actually asked to do: the UI shows this so the dialog
+    // parameters can be checked against the real command line
+    const lastrun = netscan.lastrun || {};
+    const lastparams = netscan.lastparams || {};
+    const laststats = netscan.lastscan || {};
+    const nmapinfo = {
+      command: netscan.lastcommand || '',
+      exitcode: typeof lastrun.code === 'number' ? lastrun.code : null,
+      stderr: lastrun.role === 'scan' ? String(lastrun.stderr || '').slice(-600) : '',
+      ports: lastparams.ports,
+      udpports: lastparams.udpports,
+      servicedetect: lastparams.servicedetect,
+      speed: lastparams.speed,
+      hosts_up: (laststats.hosts && laststats.hosts.up) || null,
+      hosts_total: (laststats.hosts && laststats.hosts.total) || null,
+      elapsed: laststats.runstats ? laststats.runstats.elapsed : null,
+      probes: (parseInt(lastparams.ports, 10) || 0) + (parseInt(lastparams.udpports, 10) || 0) > 0 && laststats.hosts && laststats.hosts.up
+        ? ((parseInt(lastparams.ports, 10) || 0) + (parseInt(lastparams.udpports, 10) || 0)) * parseInt(laststats.hosts.up, 10)
+        : null
+    };
     return res.json({
       scanning: scanBusy(),
-      scan: scanState,
+      scan: Object.assign({}, scanState, { nmap: nmapinfo }),
       queue: queue.length,
       monitor: mon.state,
       hosts: { total: active.length, online, offline: active.length - online, archived: list.length - active.length },

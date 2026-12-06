@@ -4,6 +4,35 @@
  */
 'use strict';
 
+/* ---------------------------------------------------- saved scan parameters
+ * The scan dialog remembers the last parameters per subnet, in this browser
+ * only (localStorage). Switching the configured subnet keeps its own set.
+ */
+var SCANOPT_KEY = 'hnm.scanopts';
+
+function scanOptsStore() {
+    try { return JSON.parse(localStorage.getItem(SCANOPT_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+
+function currentSubnetKey() {
+    return (S.status && (S.status.subnet || '')) || 'default';
+}
+
+function savedScanOpts() {
+    return scanOptsStore()[currentSubnetKey()] || null;
+}
+
+function rememberScanOpts(mode, opts) {
+    try {
+        var all = scanOptsStore();
+        all[currentSubnetKey()] = {
+            mode: mode, speed: opts.speed, ports: opts.ports,
+            udpports: opts.udpports, servicedetect: opts.servicedetect
+        };
+        localStorage.setItem(SCANOPT_KEY, JSON.stringify(all));
+    } catch (e) { /* private mode, ignore */ }
+}
+
 var S = {
     hosts: {},          // mac -> host
     now: 0,             // server time of the last hosts fetch
@@ -308,27 +337,38 @@ function renderTopbar() {
     }
 
     var banner = document.getElementById('scanBanner');
-    if (S.scanning) {
+    var scanErr = (st && st.scan && st.scan.error) || '';
+    if (!S.scanning && scanErr) {
+        banner.classList.remove('hidden');
+        banner.classList.add('failed');
+        document.getElementById('scanBannerText').textContent = 'Last scan failed: ' + scanErr;
+    } else if (S.scanning) {
+        banner.classList.remove('failed');
         banner.classList.remove('hidden');
         var info = (st && st.scan) || {};
         var elapsed = info.started ? Math.round((Date.now() - info.started) / 1000) : 0;
         var queueInfo = (st && st.queue) ? ' · ' + st.queue + ' queued' : '';
+        var target = (info.target === 'subnet' || !info.target) ? ((st && st.subnet) || 'subnet') : info.target;
         document.getElementById('scanBannerText').textContent =
-            'Scanning ' + (info.scope === 'host' ? 'host ' : 'network ') + (info.target || '') +
+            'Scanning ' + (info.scope === 'host' ? 'host ' : 'network ') + target +
             (info.type === 'discovery' ? ' (discovery)' : ' (port scan)') +
-            ' · ' + (info.hosts || 0) + ' hosts stored' + queueInfo + ' · ' + secondsToHms(elapsed);
+            ' · ' + (info.hosts || 0) + (info.hosts === 1 ? ' host stored' : ' hosts stored') + queueInfo + ' · ' + secondsToHms(elapsed);
     } else {
         banner.classList.add('hidden');
     }
 
     var lastScan = st && st.lastscan;
     var label = document.getElementById('lastScanLabel');
+    label.dataset.action = 'scan-details';
+    label.title = 'Click for scan details (parameters passed to nmap, hosts, timing)';
     if (lastScan && lastScan.runstats) {
         var scope = lastScan.scanscope === 'host' ? 'Last host scan' : 'Last scan';
         label.innerHTML = '<i class="clock outline icon"></i>' + scope + ' ' +
             esc(lastScan.runstats.startstr || '') + ' · ' +
-            esc(lastScan.runstats.hosts_found !== undefined ? lastScan.runstats.hosts_found : (lastScan.hosts ? lastScan.hosts.up : '?')) + ' hosts · ' +
-            esc(secondsToHms(lastScan.runstats.elapsed));
+            esc(lastScan.runstats.hosts_found !== undefined ? lastScan.runstats.hosts_found : (lastScan.hosts ? lastScan.hosts.up : '?')) +
+            (String(lastScan.runstats.hosts_found === 1 ? 1 : 2) === '1' ? ' host' : ' hosts') + ' · ' +
+            esc(secondsToHms(lastScan.runstats.elapsed)) +
+            (lastScan.scanscope === 'host' ? '' : ' · ' + esc(lastScan.scantype === 'discovery' ? 'discovery' : 'ports'));
     } else {
         label.innerHTML = '<i class="clock outline icon"></i>No scan has been completed yet';
     }
@@ -415,14 +455,16 @@ function rowHtml(host) {
     var dotClass = host.archived ? 'off' : (offline ? 'off' : (latency < 0 ? 'warn' : ''));
     var seenFresh = (Date.now() - (host.lastseen || 0)) < 120000;
     var selected = S.selected.has(host.mac);
+    var isScanning = parseInt(host.scanning, 10) === 1;
 
-    var out = '<tr class="' + (offline ? 'offline ' : '') + (selected ? 'selected' : '') + '" data-mac="' + attr(host.mac) + '">';
+    var out = '<tr class="' + (offline ? 'offline ' : '') + (isScanning ? 'scanning ' : '') + (selected ? 'selected' : '') + '" data-mac="' + attr(host.mac) + '">';
     out += '<td class="col-check"><input type="checkbox" data-action="select" ' + (selected ? 'checked' : '') + ' aria-label="Select host"></td>';
     out += '<td class="col-status"><span class="statusdot ' + dotClass + '" title="' +
         attr(host.archived ? 'Archived' : (offline ? 'Offline, last seen ' + ago(host.lastseen) : 'Online, ' + latText)) + '"></span></td>';
 
     out += '<td><div class="hostcell"><i class="' + attr(deviceIcon(host)) + ' icon devicon"></i><div style="min-width:0">' +
-        '<div class="namerow"><input class="nameinput" data-mac="' + attr(host.mac) + '" data-original="' + attr(name) + '" value="' + attr(name) + '" placeholder="' + attr(suggested || 'unnamed device') + '" spellcheck="false" title="Click to rename, press Enter to save"></div>';
+        '<div class="namerow"><input class="nameinput" data-mac="' + attr(host.mac) + '" data-original="' + attr(name) + '" value="' + attr(name) + '" placeholder="' + attr(suggested || 'unnamed device') + '" spellcheck="false" title="Click to rename, press Enter to save">' +
+        (isScanning ? '<span class="scanning-tag" title="Port scan in progress"><i class="notched circle loading icon"></i>Scanning…</span>' : '') + '</div>';
     if (otherNames.length > 0) {
         out += '<div class="detected">' + otherNames.map(function (n) { return esc(n); }).join(' · ') + '</div>';
     }
@@ -491,14 +533,17 @@ function renderDrawer() {
     var tcp = Object.keys(ports.tcp || {}).map(Number).sort(function (a, b) { return a - b; });
     var udp = Object.keys(ports.udp || {}).map(Number).sort(function (a, b) { return a - b; });
 
+    var scanningNow = parseInt(host.scanning, 10) === 1;
     var html = '<div class="drawer-head">' +
         '<div><h3>' + esc(displayName(host)) + '</h3>' +
         '<div class="sub">' + esc(host.ipaddr) + ' · ' + esc(host.mac) + '</div></div>' +
         '<button class="drawer-close" data-action="drawer-close" title="Close">&times;</button></div>' +
         '<div class="drawer-body">';
 
-    html += '<div class="drawer-section"><h4>Status</h4><div class="kv">' +
-        '<span>State</span><b>' + (host.archived ? 'archived' : (offline ? 'offline' : 'online')) + '</b>' +
+    html += '<div class="drawer-section"><h4>Status</h4>' +
+        (scanningNow ? '<div class="scanning-tag" style="margin-bottom:8px"><i class="notched circle loading icon"></i>Port scan in progress…</div>' : '') +
+        '<div class="kv">' +
+        '<span>State</span><b>' + (scanningNow ? 'scanning' : (host.archived ? 'archived' : (offline ? 'offline' : 'online'))) + '</b>' +
         '<span>Latency</span><b>' + (isFinite(latency) && latency >= 0 ? latency.toFixed(1) + ' ms' : 'unreachable') + '</b>' +
         '<span>Last seen</span><b>' + esc(datetime(host.lastseen)) + '</b>' +
         '<span>First seen</span><b>' + esc(datetime(host.firstseen)) + '</b>' +
@@ -790,14 +835,20 @@ function confirmModal(title, body, onConfirm) {
 function scanDialog(mac) {
     var host = mac ? S.hosts[mac] : null;
     var isHost = !!host;
-    var defSpeed = (S.settings && S.settings.speed) || 5;
-    var defPorts = (S.settings && S.settings.ports) || 1000;
-    var defUdp = (S.settings && S.settings.udpports) || 20;
+    // last parameters used for this subnet in this browser (localStorage)
+    var saved = savedScanOpts() || {};
+    var defSpeed = saved.speed || (S.settings && S.settings.speed) || 5;
+    var defPorts = saved.ports || (S.settings && S.settings.ports) || 1000;
+    var defUdp = (saved.udpports !== undefined && saved.udpports !== null) ? saved.udpports : ((S.settings && S.settings.udpports !== undefined) ? S.settings.udpports : 20);
+    var defService = (saved.servicedetect !== undefined && saved.servicedetect !== null)
+        ? String(saved.servicedetect) === '1'
+        : String((S.settings && S.settings.servicedetect) || 0) === '1';
+
     var html = '<div class="modal-head"><i class="bolt icon" style="color:#3b82f6"></i>Scan ' + esc(isHost ? host.ipaddr : (S.status ? S.status.subnet : 'network')) + '</div>' +
         '<div class="modal-body">';
     if (!isHost) {
         html += '<div class="radio-cards">' +
-            '<div class="radio-card active" data-scanmode="discovery"><b><i class="search icon"></i> Quick discovery</b>' +
+            '<div class="radio-card" data-scanmode="discovery"><b><i class="search icon"></i> Quick discovery</b>' +
             '<span>Finds every device using ARP and mDNS. Takes a few seconds and is safe to run often.</span></div>' +
             '<div class="radio-card" data-scanmode="portscan"><b><i class="plug icon"></i> Full port scan</b>' +
             '<span>Scans ports on every host. Results appear as hosts are scanned.</span></div></div>';
@@ -833,27 +884,69 @@ function scanDialog(mac) {
         '<label for="scanService">Detect service versions (-sV)</label></div>' +
         '<div class="hint">Slower, but shows product and version per port.</div></div>' +
         '</div>' +
+        '<div class="hint" style="margin-top:10px"><i class="save icon"></i>These choices are remembered for ' +
+        esc(currentSubnetKey()) + ' in this browser.</div>' +
         '<div class="modal-actions"><button class="btn" data-action="modal-close">Cancel</button>' +
         '<button class="btn primary" data-action="start-scan" data-mac="' + attr(mac || '') + '"><i class="bolt icon"></i>Start scan</button></div>';
     openModal(html);
 
-    var mode = isHost ? 'portscan' : 'discovery';
-    document.getElementById('scanSpeed').value = defSpeed;
+    document.getElementById('scanSpeed').value = String(defSpeed);
     document.getElementById('scanPorts').value = String(defPorts);
     document.getElementById('scanUdp').value = String(defUdp);
-    document.getElementById('scanService').checked = String((S.settings && S.settings.servicedetect) || 0) === '1';
+    document.getElementById('scanService').checked = defService;
+
+    var applyMode = function (next) {
+        S.scanDialogMode = next;
+        document.querySelectorAll('[data-scanmode]').forEach(function (el) {
+            el.classList.toggle('active', el.dataset.scanmode === next);
+        });
+        ['scanPorts', 'scanSpeed', 'scanUdp', 'scanService'].forEach(function (id) {
+            var input = document.getElementById(id);
+            if (input && input.parentElement) input.parentElement.style.opacity = next === 'discovery' ? '.4' : '1';
+        });
+    };
     document.querySelectorAll('[data-scanmode]').forEach(function (el) {
-        el.onclick = function () {
-            mode = el.dataset.scanmode;
-            document.querySelectorAll('[data-scanmode]').forEach(function (x) { x.classList.remove('active'); });
-            el.classList.add('active');
-            ['scanPorts', 'scanSpeed', 'scanUdp', 'scanService'].forEach(function (id) {
-                var input = document.getElementById(id);
-                if (input && input.parentElement) input.parentElement.style.opacity = mode === 'discovery' ? '.4' : '1';
-            });
-        };
+        el.onclick = function () { applyMode(el.dataset.scanmode); };
     });
-    S.scanDialogMode = mode;
+    applyMode(isHost ? 'portscan' : (saved.mode === 'portscan' ? 'portscan' : 'discovery'));
+}
+
+/* What nmap was actually asked to do — lets you check that the dialog
+ * parameters (speed, port counts, -sV) reached the command line. */
+function scanDetailsDialog() {
+    var st = S.status || {};
+    var ls = st.lastscan || {};
+    var rs = ls.runstats || {};
+    var live = (st.scan && st.scan.nmap) || {};
+    var running = !!(st.scan && st.scan.running);
+    var p = running ? live : (ls.params || {});
+    var hosts = (running ? { up: live.hosts_up, total: live.hosts_total } : { up: (ls.hosts || {}).up, total: (ls.hosts || {}).total });
+    var ports = (parseInt(p.ports, 10) || 0) + (parseInt(p.udpports, 10) || 0);
+    var probes = running ? live.probes : (ports > 0 && parseInt(hosts.up, 10) > 0 ? ports * parseInt(hosts.up, 10) : null);
+    var elapsed = running ? null : (rs.elapsed !== undefined ? rs.elapsed : live.elapsed);
+    var exitcode = running ? null : (ls.nmapexit !== undefined ? ls.nmapexit : live.exitcode);
+    var scope = running ? (st.scan.scope || '—') : (ls.scanscope || '—');
+    var command = (running ? live.command : (ls.command || live.command)) || '';
+
+    var html = '<div class="modal-head"><i class="terminal icon" style="color:#3b82f6"></i>Scan details' +
+        (running ? ' <span class="scanning-tag"><i class="notched circle loading icon"></i>in progress</span>' : '') + '</div>' +
+        '<div class="modal-body">' +
+        '<div class="kv">' +
+        '<span>Scope</span><b>' + esc(scope === 'host' ? 'single host' : (scope === 'subnet' ? 'whole subnet' : scope)) + '</b>' +
+        '<span>Requested</span><b>' + esc((p.ports !== undefined && p.ports !== null ? p.ports + ' TCP' : '—') +
+            ' + ' + (p.udpports || 0) + ' UDP · speed ' + (p.speed || '?') + (String(p.servicedetect) === '1' ? ' · -sV' : '')) + '</b>' +
+        '<span>Hosts up</span><b>' + esc((hosts.up !== null && hosts.up !== undefined ? hosts.up : '?') +
+            (hosts.total ? ' of ' + hosts.total + ' addressed' : '')) + '</b>' +
+        '<span>Port probes</span><b>' + esc(probes ? probes.toLocaleString() + (hosts.up ? ' (' + ports + ' ports × ' + hosts.up + ' hosts)' : '') : '—') + '</b>' +
+        '<span>Took</span><b>' + esc(elapsed !== null && elapsed !== undefined ? secondsToHms(elapsed) : (running ? 'running…' : '—')) + '</b>' +
+        '<span>nmap exit</span><b>' + esc(exitcode === null || exitcode === undefined ? (running ? 'running…' : '—') : exitcode) + '</b>' +
+        '</div>' +
+        (st.scan && st.scan.error ? '<div class="hint" style="color:#f87171;margin-top:12px"><i class="exclamation triangle icon"></i>' + esc(st.scan.error) + '</div>' : '') +
+        '<label style="display:block;margin:14px 0 6px;color:#8ea3bd;font-size:12px">Command line passed to nmap' +
+        (running ? ' (this run)' : ' (last completed scan)') + '</label>' +
+        '<pre class="cmd">' + esc(command || 'no scan has run yet') + '</pre>' +
+        '<div class="modal-actions"><button class="btn" data-action="modal-close">Close</button></div></div>';
+    openModal(html, 'wide');
 }
 
 async function settingsDialog() {
@@ -1173,11 +1266,13 @@ document.addEventListener('click', function (event) {
                 servicedetect: document.getElementById('scanService').checked ? 1 : 0
             };
             var mode = host ? 'portscan' : S.scanDialogMode;
+            rememberScanOpts(mode, opts);
             closeModal();
             if (mode === 'discovery') { opts.ports = 0; opts.udpports = 0; runScan('subnet', 'discovery', opts); }
             else runScan(host ? host.ipaddr : 'subnet', 'portscan', opts);
             break;
         }
+        case 'scan-details': scanDetailsDialog(); break;
         case 'settings': settingsDialog(); break;
         case 'save-settings': saveSettings(); break;
         case 'import-export': importExportDialog(); break;

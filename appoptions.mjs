@@ -6,6 +6,26 @@ import appUtils from './apputils.mjs'; //utility functions
 const logger = new appLogger();
 const utils = new appUtils();
 
+// Options that may be supplied through the environment (docker .env) instead of
+// the json file. Secrets never belong in app-options.json.
+const ENV_KEYS = [
+    'HTTPport', 'SUBNET', 'NMAP_SPEED', 'NMAP_PORTS', 'NMAP_UDP_PORTS', 'NMAP_TIMEOUT',
+    'MONITOR_INTERVAL', 'KEEP_STATS_HISTORY', 'AUTO_ARCHIVE_DAYS', 'IPV6_ENABLE',
+    'SERVICE_DETECT', 'SCAN_ON_START',
+    'ADMIN_PASSWORD', 'ADMIN_PASSWORD_HASH', 'SESSION_SECRET',
+    'NOTIFY_WEBHOOK_URL', 'NOTIFY_ZABBIX_SERVER', 'NOTIFY_ZABBIX_HOST', 'NOTIFY_ZABBIX_KEY',
+    'NOTIFY_SMTP_HOST', 'NOTIFY_SMTP_PORT', 'NOTIFY_SMTP_SECURE', 'NOTIFY_SMTP_USER',
+    'NOTIFY_SMTP_PASS', 'NOTIFY_EMAIL_FROM', 'NOTIFY_EMAIL_TO',
+    'NOTIFY_ON_NEW_DEVICE', 'NOTIFY_ON_HOST_DOWN', 'NOTIFY_ON_HOST_UP', 'NOTIFY_ON_NEW_PORT'
+];
+
+const NUMERIC_KEYS = [
+    'HTTPport', 'NMAP_SPEED', 'NMAP_PORTS', 'NMAP_UDP_PORTS', 'NMAP_TIMEOUT', 'MONITOR_INTERVAL',
+    'KEEP_STATS_HISTORY', 'AUTO_ARCHIVE_DAYS', 'IPV6_ENABLE', 'SERVICE_DETECT', 'SCAN_ON_START',
+    'NOTIFY_SMTP_PORT', 'NOTIFY_SMTP_SECURE',
+    'NOTIFY_ON_NEW_DEVICE', 'NOTIFY_ON_HOST_DOWN', 'NOTIFY_ON_HOST_UP', 'NOTIFY_ON_NEW_PORT'
+];
+
 class appOptions {
     #options = {}; //define internal properties
     #optionsfilelastmod = ''; //define last modification time of the options file
@@ -22,10 +42,33 @@ class appOptions {
         NPING_CMD: "/usr/bin/nping --privileged --arp -c10 --rate=100",
         NMAP_CRON: "30 03 * * *",// default full scan schedule at 3:30am
         NMAP_CRON_ENABLE: 0, //disable scheduled scanning by default
-        MONITOR_INTERVAL: 30, // how often the web UI refreshes host reachability, seconds. 0 disables it.
+        MONITOR_INTERVAL: 30, // how often host reachability is refreshed, seconds. 0 disables the monitor loop.
         REDIS_URL: "redis://127.0.0.1:30451", // non-standard redis port, this is for docker container to run on host network
         KEEP_STATS_HISTORY: 30, //keep 30 days of scan stats history by default
-        FIRST_RUN: 1 //first run indicator, will show settings menu in browser on the first start
+        FIRST_RUN: 1, //first run indicator, will show settings menu in browser on the first start
+        // --- 2.2 ---
+        SERVICE_DETECT: 0, // -sV service/version detection on open ports
+        IPV6_ENABLE: 1, // enrich hosts with addresses from the IPv6 neighbour table
+        AUTO_ARCHIVE_DAYS: 0, // archive hosts not seen for N days, 0 = never
+        SCAN_ON_START: 0, // run a discovery scan on startup
+        ADMIN_PASSWORD: '', // plaintext password, prefer ADMIN_PASSWORD_HASH
+        ADMIN_PASSWORD_HASH: '', // scrypt$N$r$p$salt$hash
+        SESSION_SECRET: '', // secret for signing the auth cookie
+        NOTIFY_WEBHOOK_URL: '',
+        NOTIFY_ZABBIX_SERVER: '',
+        NOTIFY_ZABBIX_HOST: '',
+        NOTIFY_ZABBIX_KEY: 'homenetmon.event',
+        NOTIFY_SMTP_HOST: '',
+        NOTIFY_SMTP_PORT: 587,
+        NOTIFY_SMTP_SECURE: 0,
+        NOTIFY_SMTP_USER: '',
+        NOTIFY_SMTP_PASS: '',
+        NOTIFY_EMAIL_FROM: '',
+        NOTIFY_EMAIL_TO: '',
+        NOTIFY_ON_NEW_DEVICE: 1,
+        NOTIFY_ON_HOST_DOWN: 1,
+        NOTIFY_ON_HOST_UP: 1,
+        NOTIFY_ON_NEW_PORT: 1
     };
 
     constructor() {
@@ -43,6 +86,9 @@ class appOptions {
 
     get(option) {
         this.#rereadOptions(); //make sure options are in sync
+        if (ENV_KEYS.includes(option) && this.envSet(option)) {
+            return this.#fromEnv(option, process.env[option]);
+        }
         if (typeof (this.#options[option]) != 'undefined') {
             return this.#options[option];
         }
@@ -50,6 +96,18 @@ class appOptions {
             logger.error(`AppOptions: The option ${option} does not exist!`);
             return null;
         }
+    }
+
+    #fromEnv(option, value) {
+        if (NUMERIC_KEYS.includes(option)) {
+            const num = parseInt(value, 10);
+            return Number.isFinite(num) ? num : this.#defaults[option];
+        }
+        return String(value);
+    }
+
+    envSet(name) {
+        return typeof process.env[name] !== 'undefined' && process.env[name] !== '';
     }
 
     all() {
@@ -79,6 +137,17 @@ class appOptions {
             changed = true;
         }
         if (changed) this.writeOptionsToFile();
+    }
+
+    // Ensure a stable session secret even on installations that never set one.
+    sessionSecret() {
+        if (this.envSet('SESSION_SECRET')) return process.env.SESSION_SECRET;
+        const stored = this.get('SESSION_SECRET');
+        if (stored) return stored;
+        const secret = utils.randomString(48);
+        this.set('SESSION_SECRET', secret);
+        logger.log('AppOptions: generated a new SESSION_SECRET');
+        return secret;
     }
 
     // Older versions used nmap --top-ports, which some nmap builds reject

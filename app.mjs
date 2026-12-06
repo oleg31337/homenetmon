@@ -10,6 +10,9 @@ import appOptions from './appoptions.mjs'; //options class
 import hostDB from './hostdb.mjs'; //host data mgmt class
 import appUtils from './apputils.mjs'; //utility functions
 import netScanner from './netscanner.mjs' //network scanning functions
+import notifier from './notify.mjs';
+import appAuth from './auth.mjs';
+import monitor from './monitor.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,6 +21,9 @@ const hostdb = new hostDB(); // define hosts class
 const logger = new appLogger();// define logger class
 const utils = new appUtils();//define utils class
 const netscan = new netScanner();//define network scanning class
+const notify = new notifier();
+const auth = new appAuth();
+const mon = new monitor({ netscan, hostdb, notifier: notify, isBusy: () => scanBusy() });
 
 const VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version; }
@@ -32,17 +38,19 @@ const scanState = {
   target: '',
   started: 0,
   finished: 0,
-  hosts: 0,
+  hosts: 0,      // hosts stored so far
   error: ''
 };
+const scanSeen = new Set(); // macs found during the current scan
+const bootTime = Date.now();
 
 const nmapCron = new cron.CronJob(options.get('NMAP_CRON'), scheduledScan); //cron object
 
 const app = express(); // initialize Express app
 app.disable('x-powered-by');
 app.set('trust proxy', 1); // support for the app behind reverse proxy
-app.use(express.json({ limit: '5mb' }));
-app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use('/', express.static(path.join(__dirname, 'public'), {
   etag: true,
   maxAge: 0,
@@ -68,6 +76,37 @@ function scanBusy() {
   return netscan.isScanning() || scanState.running;
 }
 
+function cleanTags(value) {
+  const list = Array.isArray(value) ? value : String(value || '').split(',');
+  return list.map(t => String(t).trim().replace(/[<>\u0000-\u001f]/g, '')).filter(Boolean).slice(0, 12);
+}
+
+// Enrich a scan result with data nmap does not provide and persist it.
+// Returns the notification events produced by this batch.
+async function recordHosts(hosts) {
+  const events = { newDevices: [], newPorts: [] };
+  const neighbours = netscan.readNeighbour6();
+  for (const host of hosts) {
+    try {
+      if (!host.mac) continue;
+      if (!host.vendor) host.vendor = netscan.vendorFor(host.mac);
+      if (!host.ipaddr6 && neighbours[host.mac]) host.ipaddr6 = neighbours[host.mac];
+      host.online = 1; // nmap just saw it
+      const result = await hostdb.upsertHost(host.mac, host);
+      if (result.error) continue;
+      scanSeen.add(host.mac);
+      if (result.isNew && result.host) events.newDevices.push(result.host);
+      if (result.newPorts && result.newPorts.length > 0 && result.host) {
+        events.newPorts.push({ host: result.host, ports: result.newPorts });
+      }
+    } catch (error) {
+      logger.error('recordHosts: ' + (error.message || error));
+    }
+  }
+  scanState.hosts = scanSeen.size;
+  return events;
+}
+
 async function runScan(target, type, opts) {
   const scope = (target === 'subnet' || utils.validateIPsubnet(target)) ? 'subnet' : 'host';
   scanState.running = true;
@@ -78,32 +117,59 @@ async function runScan(target, type, opts) {
   scanState.finished = 0;
   scanState.error = '';
   scanState.hosts = 0;
+  scanSeen.clear();
+  const hostsBefore = await hostdb.countHosts();
   if (scope === 'host') {
     const mac = await hostdb.getmac(target);
     if (mac) await hostdb.set(mac, 'scanning', 1); // show progress in the UI right away
   }
+  const events = { newDevices: [], newPorts: [] };
   try {
-    const results = await netscan.portScan(target, type, opts);
+    // let a monitor sweep that is already running finish first: two nmap runs
+    // on the same subnet slow each other down badly
+    for (let i = 0; i < 100 && netscan.isSweeping(); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    const results = await netscan.portScan(target, type, opts, {
+      // progressive: every host is stored as soon as nmap reports it, so the UI
+      // fills in during a long scan and an abort keeps what was already found
+      onHosts: async (hosts) => {
+        const batch = await recordHosts(hosts);
+        events.newDevices.push(...batch.newDevices);
+        events.newPorts.push(...batch.newPorts);
+      }
+    });
     const hostcount = results && results.hosts ? Object.keys(results.hosts).length : 0;
-    scanState.hosts = hostcount;
     if (hostcount > 0) {
-      await hostdb.setAllhosts(results.hosts);
-      await hostdb.setStats(results.stats);
+      const batch = await recordHosts(Object.values(results.hosts));
+      events.newDevices.push(...batch.newDevices);
+      events.newPorts.push(...batch.newPorts);
+      await hostdb.rebuildARPtable();
     }
-    else if (results && results.stats && results.stats.runstats) {
-      await hostdb.setStats(results.stats);
-    }
+    if (results && results.stats && results.stats.runstats) await hostdb.setStats(results.stats);
+    scanState.hosts = scanSeen.size;
     logger.log(`scan finished: ${scope} ${target}, ${hostcount} hosts`);
+
+    // notifications (never for the first scan on an empty database)
+    if (hostsBefore > 0) {
+      const seenIds = new Set();
+      for (const host of events.newDevices) {
+        if (seenIds.has(host.mac)) continue;
+        seenIds.add(host.mac);
+        notify.newDevice(host);
+      }
+      for (const change of events.newPorts) notify.newPorts(change.host, change.ports);
+    }
     return hostcount;
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
     if (message === 'nmap was killed') {
-      logger.log('scan aborted by user');
+      logger.log(`scan aborted by user (${scanSeen.size} hosts kept)`);
     } else {
       logger.error('scan failed: ' + message);
       scanState.error = message;
     }
-    return -1;
+    return scanSeen.size;
   } finally {
     if (scope === 'host') {
       const mac = await hostdb.getmac(target);
@@ -113,6 +179,40 @@ async function runScan(target, type, opts) {
     scanState.finished = Date.now();
   }
 }
+
+// sequential queue for "scan these hosts" requests
+const queue = [];
+let queueRunning = false;
+
+async function drainQueue() {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    while (queue.length > 0) {
+      const job = queue.shift();
+      const host = await hostdb.getHost(job.mac);
+      if (!host || !host.ipaddr) continue;
+      await runScan(host.ipaddr, 'portscan', job.options);
+    }
+  } finally {
+    queueRunning = false;
+  }
+}
+
+function enqueueHostScans(macs, opts) {
+  for (const mac of macs) queue.push({ mac, options: opts });
+  drainQueue();
+  return macs.length;
+}
+
+// ---------------------------------------------------------------------------
+// auth endpoints (public)
+// ---------------------------------------------------------------------------
+app.get('/api/auth', (req, res) => auth.status(req, res));
+app.post('/api/login', (req, res) => auth.login(req, res));
+app.post('/api/logout', (req, res) => auth.logout(req, res));
+
+app.use('/api', auth.middleware());
 
 // ---------------------------------------------------------------------------
 // API
@@ -127,23 +227,29 @@ app.get('/api/status', async (req, res) => {
   try {
     const hosts = await hostdb.getAllHosts() || {};
     const list = Object.values(hosts);
-    const offlineafter = Math.max(180, (parseInt(options.get('MONITOR_INTERVAL'), 10) || 30) * 4) * 1000;
+    const limit = mon.offlineAfterMs;
     const now = Date.now();
-    const online = list.filter(h => now - (h.lastseen || 0) < offlineafter).length;
+    const active = list.filter(h => !h.archived);
+    const online = active.filter(h => h.online && now - (h.lastseen || 0) < limit).length;
     return res.json({
       scanning: scanBusy(),
       scan: scanState,
-      hosts: { total: list.length, online: online, offline: list.length - online },
+      queue: queue.length,
+      monitor: mon.state,
+      hosts: { total: active.length, online, offline: active.length - online, archived: list.length - active.length },
       lastscan: await hostdb.getlastStats(),
       subnet: options.get('SUBNET'),
       localip: netscan.localprimaryip,
       localsubnet: netscan.localprimarysubnet,
+      localipv6: netscan.localipv6,
       version: VERSION,
       nmapversion: await netscan.nmapVersion(),
       monitorinterval: parseInt(options.get('MONITOR_INTERVAL'), 10) || 0,
-      offlineafter: offlineafter,
+      offlineafter: limit,
+      auth: { required: auth.enabled },
+      notifications: notify.channels,
       now: now,
-      uptime: Math.round(process.uptime())
+      uptime: Math.round((now - bootTime) / 1000)
     });
   } catch (error) {
     logger.error('/api/status:', error);
@@ -193,9 +299,20 @@ app.get('/api/gethost', async (req, res) => { // Parameters: url query: address 
   await hostdb.set(host.mac, 'latency', latency);
   if (latency >= 0) { //set last seen date if host is online
     host.lastseen = Date.now();
+    host.online = 1;
     await hostdb.set(host.mac, 'lastseen', host.lastseen);
+    await hostdb.set(host.mac, 'online', 1);
   }
   return res.json(host);
+});
+
+app.get('/api/hosthistory', async (req, res) => {
+  const mac = asString(req.query.mac);
+  if (!utils.validateMac(mac)) return fail(res, 'Malformed MAC address');
+  const host = await hostdb.getHost(mac);
+  if (!host) return fail(res, 'No host data for ' + mac);
+  const history = await hostdb.getHistory(mac, 50);
+  return res.json({ host, history });
 });
 
 app.post('/api/ping', async (req, res) => { // Parameters: body:{"ip":"x.x.x.x"}
@@ -207,29 +324,71 @@ app.post('/api/ping', async (req, res) => { // Parameters: body:{"ip":"x.x.x.x"}
     if (mac) {
       await hostdb.set(mac, 'lastseen', Date.now());
       await hostdb.set(mac, 'latency', latency);
+      await hostdb.set(mac, 'online', 1);
     }
   }
   return res.json({ msg: 'ok', latency: latency });
 });
 
-// Fast refresh of reachability for the whole subnet. Uses one nmap ARP sweep
-// plus the kernel arp table instead of pinging every host from the browser.
+// On-demand reachability refresh. One ARP sweep on the server instead of one
+// ping request per host per browser tab.
 let lastSweepBy = 0;
 app.post('/api/pingall', async (req, res) => {
   try {
     if (scanBusy()) return res.json({ err: ['Busy', 'A network scan is in progress'] });
     if (Date.now() - lastSweepBy < 5000) return res.json({ msg: 'throttled' });
     lastSweepBy = Date.now();
-    const sweep = await netscan.sweepDiscovery();
-    await hostdb.updateReachability(sweep.hosts);
-    return res.json({ msg: 'ok', found: Object.keys(sweep.hosts).length });
+    const oldCount = await hostdb.countHosts();
+    const sweep = await netscan.sweepDiscovery({ mdns: false });
+    const summary = await hostdb.applySweep(sweep.hosts);
+    if (oldCount > 0) for (const host of summary.newDevices) notify.newDevice(host);
+    for (const host of summary.online) notify.hostUp(host);
+    return res.json({ msg: 'ok', found: Object.keys(sweep.hosts).length, new: summary.newDevices.length });
   } catch (error) {
     logger.error('/api/pingall:', error);
     return fail(res, 'Unable to refresh host status');
   }
 });
 
-app.post('/api/netscan', async (req, res) => { // Parameters: body: {"ip": "ipaddress|subnet", "type": "portscan|discovery", "options":{speed,ports,udpports}}
+app.post('/api/wake', async (req, res) => {
+  const mac = asString(req.body.mac);
+  if (!utils.validateMac(mac)) return fail(res, 'Malformed MAC address');
+  try {
+    const results = await netscan.sendWol(mac);
+    const sent = results.filter(r => r.ok).length;
+    if (sent === 0) return fail(res, 'Unable to send the wake-on-lan packet');
+    return res.json({ msg: ['Wake packet sent', `${sent} broadcast(s) sent for ${mac}`], results });
+  } catch (error) {
+    return fail(res, error.message || 'Wake-on-LAN failed');
+  }
+});
+
+app.post('/api/hostmeta', async (req, res) => { // name, tags, notes, archived
+  const mac = asString(req.body.mac);
+  if (!utils.validateMac(mac)) return fail(res, 'Malformed MAC address');
+  const host = await hostdb.getHost(mac);
+  if (!host) return fail(res, 'No such host');
+  const fields = {};
+  if (typeof req.body.name !== 'undefined') {
+    const name = asString(req.body.name);
+    if (name.length > 64) return fail(res, 'Name is too long (64 characters max)');
+    if (/[<>\u0000-\u001f]/.test(name)) return fail(res, 'Name contains invalid characters');
+    fields.name = name;
+  }
+  if (typeof req.body.tags !== 'undefined') fields.tags = cleanTags(req.body.tags);
+  if (typeof req.body.notes !== 'undefined') {
+    const notes = asString(req.body.notes);
+    if (notes.length > 2000) return fail(res, 'Notes are too long (2000 characters max)');
+    fields.notes = notes;
+  }
+  if (typeof req.body.archived !== 'undefined') fields.archived = req.body.archived ? 1 : 0;
+  if (Object.keys(fields).length === 0) return fail(res, 'Nothing to update');
+  const result = await hostdb.setFields(mac, fields);
+  if (result instanceof Error) return fail(res, 'Error saving host');
+  return ok(res, 'ok', { host: await hostdb.getHost(mac) });
+});
+
+app.post('/api/netscan', async (req, res) => { // Parameters: body: {"ip": "ipaddress|subnet", "type": "portscan|discovery", "options":{speed,ports,udpports,servicedetect}}
   const ipaddr = asString(req.body.ip);
   if (ipaddr === '') return fail(res, 'Missing IP information');
   const isSubnet = ipaddr === 'subnet' || utils.validateIPsubnet(ipaddr);
@@ -253,6 +412,7 @@ app.post('/api/netscan', async (req, res) => { // Parameters: body: {"ip": "ipad
   if (Number.isFinite(ports) && ports >= 0) opts.ports = ports;
   else delete opts.ports;
   if (Number.isFinite(udpports) && udpports >= 0) opts.udpports = udpports;
+  if (typeof opts.servicedetect !== 'undefined') opts.servicedetect = (opts.servicedetect === true || opts.servicedetect === 'true' || opts.servicedetect === 1) ? 1 : 0;
 
   const type = req.body.type === 'discovery' || opts.ports === 0 ? 'discovery' : 'portscan';
   // start the scan in the background, report progress through /api/status
@@ -261,6 +421,20 @@ app.post('/api/netscan', async (req, res) => { // Parameters: body: {"ip": "ipad
     return ok(res, ['Scan started', 'Network scan started. Hosts will appear as they are found.']);
   }
   return ok(res, ['Scan started', 'Host scan started. It will take a few moments to complete.']);
+});
+
+app.post('/api/bulkscan', async (req, res) => { // scan a list of hosts (sequentially)
+  const macs = Array.isArray(req.body.macs) ? req.body.macs.filter(m => utils.validateMac(m)) : [];
+  if (macs.length === 0) return fail(res, 'No valid hosts selected');
+  if (scanBusy()) return res.json({ err: ['Busy', 'Another network scan is in progress'] });
+  const opts = {
+    speed: parseInt(req.body.speed, 10) || options.get('NMAP_SPEED'),
+    ports: parseInt(req.body.ports, 10) || options.get('NMAP_PORTS'),
+    udpports: Number.isFinite(parseInt(req.body.udpports, 10)) ? parseInt(req.body.udpports, 10) : 0,
+    servicedetect: req.body.servicedetect ? 1 : 0
+  };
+  enqueueHostScans(macs, opts);
+  return ok(res, ['Scan queued', `${macs.length} host(s) queued for a port scan`]);
 });
 
 app.post('/api/abortscan', async (req, res) => {
@@ -288,12 +462,12 @@ app.get('/api/getscanhistory', async (req, res) => {
   return res.json(history.slice(-limit));
 });
 
-app.post('/api/setname', async (req, res) => { // Rename host: mac, newname
+app.post('/api/setname', async (req, res) => { // kept for compatibility: mac, newname
   const mac = asString(req.body.mac);
   const newname = asString(req.body.newname);
   if (!utils.validateMac(mac)) return fail(res, 'Malformed MAC address');
   if (newname.length > 64) return fail(res, 'Name is too long (64 characters max)');
-  if (/[\u0000-\u001f<>]/.test(newname)) return fail(res, 'Name contains invalid characters');
+  if (/[<>\u0000-\u001f]/.test(newname)) return fail(res, 'Name contains invalid characters');
   const result = await hostdb.set(mac, 'name', newname);
   if (result instanceof Error) return fail(res, 'Error setting new name');
   return ok(res, 'ok');
@@ -305,6 +479,37 @@ app.post('/api/deletehost', async (req, res) => { // Delete host: mac
   const result = await hostdb.del(mac);
   if (result instanceof Error) return fail(res, 'Error deleting host');
   return ok(res, 'ok');
+});
+
+app.post('/api/bulkdelete', async (req, res) => {
+  const macs = Array.isArray(req.body.macs) ? req.body.macs.filter(m => utils.validateMac(m)) : [];
+  if (macs.length === 0) return fail(res, 'No valid hosts selected');
+  const deleted = await hostdb.delMany(macs);
+  return ok(res, ['Deleted', `${deleted.length} host(s) removed`], { deleted });
+});
+
+app.post('/api/bulktag', async (req, res) => {
+  const macs = Array.isArray(req.body.macs) ? req.body.macs.filter(m => utils.validateMac(m)) : [];
+  if (macs.length === 0) return fail(res, 'No valid hosts selected');
+  const tags = cleanTags(req.body.tags);
+  const mode = req.body.mode === 'remove' ? 'remove' : 'add';
+  for (const mac of macs) {
+    const host = await hostdb.getHost(mac);
+    if (!host) continue;
+    let next = host.tags || [];
+    if (mode === 'add') next = Array.from(new Set([...next, ...tags]));
+    else next = next.filter(t => !tags.includes(t));
+    await hostdb.setFields(mac, { tags: next });
+  }
+  return ok(res, ['Tags updated', `${macs.length} host(s) updated`]);
+});
+
+app.post('/api/bulkarchive', async (req, res) => {
+  const macs = Array.isArray(req.body.macs) ? req.body.macs.filter(m => utils.validateMac(m)) : [];
+  if (macs.length === 0) return fail(res, 'No valid hosts selected');
+  const archived = req.body.archived ? 1 : 0;
+  for (const mac of macs) await hostdb.setFields(mac, { archived });
+  return ok(res, [archived ? 'Archived' : 'Restored', `${macs.length} host(s) updated`]);
 });
 
 app.get('/api/getsettings', async (req, res) => {
@@ -319,12 +524,18 @@ app.get('/api/getsettings', async (req, res) => {
       cronexpr: options.get('NMAP_CRON'),
       cronenable: options.get('NMAP_CRON_ENABLE'),
       monitorinterval: options.get('MONITOR_INTERVAL'),
+      servicedetect: options.get('SERVICE_DETECT'),
+      ipv6enable: options.get('IPV6_ENABLE'),
+      autoarchive: options.get('AUTO_ARCHIVE_DAYS'),
       localsubnet: netscan.localsubnet,
       localprimaryip: netscan.localprimaryip,
       localprimarysubnet: netscan.localprimarysubnet,
+      localipv6: netscan.localipv6,
       firstrun: options.get('FIRST_RUN'), // let frontend know if it is a first run.
       version: VERSION,
-      nmapversion: await netscan.nmapVersion()
+      nmapversion: await netscan.nmapVersion(),
+      auth: { required: auth.enabled, passwordFromEnv: options.envSet('ADMIN_PASSWORD_HASH') || options.envSet('ADMIN_PASSWORD') },
+      notifications: notify.channels
     };
     return res.json(settings);
   } catch (error) {
@@ -353,10 +564,14 @@ app.post('/api/savesettings', async (req, res) => { // Save settings endpoint
     if (!Number.isFinite(udpports) || udpports < 0 || udpports > 65535) throw new Error('Invalid number of UDP ports');
     const monitor = parseInt(body.monitorinterval, 10);
     if (!Number.isFinite(monitor) || monitor < 0 || monitor > 3600) throw new Error('Invalid refresh interval');
+    const archiveDays = parseInt(body.autoarchive, 10);
+    if (!Number.isFinite(archiveDays) || archiveDays < 0 || archiveDays > 3650) throw new Error('Invalid archive period');
     const cronexpr = asString(body.cronexpr);
     try { new cron.CronTime(cronexpr); } catch (error) { throw new Error('Invalid cron expression'); }
 
     const cronenable = typeof body.cronenable == 'undefined' || body.cronenable === false || body.cronenable === 'false' ? 0 : 1;
+    const servicedetect = (body.servicedetect === true || body.servicedetect === 'true' || body.servicedetect === 1) ? 1 : 0;
+    const ipv6enable = typeof body.ipv6enable == 'undefined' ? options.get('IPV6_ENABLE') : ((body.ipv6enable === true || body.ipv6enable === 'true' || body.ipv6enable === 1) ? 1 : 0);
     options.setMany({
       SUBNET: cidr,
       NMAP_SPEED: speed,
@@ -364,7 +579,10 @@ app.post('/api/savesettings', async (req, res) => { // Save settings endpoint
       NMAP_UDP_PORTS: udpports,
       NMAP_CRON: cronexpr,
       NMAP_CRON_ENABLE: cronenable,
-      MONITOR_INTERVAL: monitor
+      MONITOR_INTERVAL: monitor,
+      SERVICE_DETECT: servicedetect,
+      IPV6_ENABLE: ipv6enable,
+      AUTO_ARCHIVE_DAYS: archiveDays
     });
 
     if (cronenable) { // schedule cron job
@@ -375,6 +593,7 @@ app.post('/api/savesettings', async (req, res) => { // Save settings endpoint
       nmapCron.stop();
       logger.log('Disabling scheduled network scan');
     }
+    mon.restart();
 
     if (typeof body.firstrun != 'undefined' && (body.firstrun == 'on' || body.firstrun === true || body.firstrun == 1)) {
       options.set('FIRST_RUN', 0); //reset first run status
@@ -402,11 +621,50 @@ app.post('/api/importhostsjson', async (req, res) => { // Import hosts data
     }
     logger.log('/api/importhostsjson: Importing ' + Object.keys(clean).length + ' hosts');
     const state = await hostdb.setAllhosts(clean);
-    if (state instanceof Error) return fail(res, 'Error importing hosts. Check app logs.');
+    if (state instanceof Error || state.error) return fail(res, 'Error importing hosts. Check app logs.');
     return ok(res, ['Success', 'Hosts file imported successfully']);
   } catch (error) {
     logger.error('/api/importhostsjson:', error);
     return fail(res, 'Hosts file is invalid');
+  }
+});
+
+// CSV import: the columns exported by the UI (IP, MAC, optional name/tags/vendor).
+app.post('/api/importcsv', async (req, res) => {
+  const csv = asString(req.body.csv);
+  if (!csv) return fail(res, 'CSV is empty');
+  try {
+    const rows = utils.parseCSV(csv);
+    if (rows.length < 2) return fail(res, 'CSV has no data rows');
+    const header = rows[0].map(h => h.toLowerCase().replace(/\s+/g, ''));
+    const col = (names) => header.findIndex(h => names.includes(h));
+    const ipCol = col(['ipaddress', 'ip']);
+    const macCol = col(['macaddress', 'mac']);
+    const nameCol = col(['customname', 'name']);
+    const tagsCol = col(['tags']);
+    const vendorCol = col(['vendor']);
+    if (ipCol < 0 || macCol < 0) return fail(res, 'CSV must have IP Address and MAC Address columns');
+    const hosts = {};
+    let skipped = 0;
+    for (const row of rows.slice(1)) {
+      const ipaddr = String(row[ipCol] || '').trim();
+      const mac = String(row[macCol] || '').trim().toLowerCase();
+      if (!utils.validateIPaddress(ipaddr) || !utils.validateMac(mac)) { skipped += 1; continue; }
+      hosts[mac] = {
+        ipaddr,
+        mac,
+        name: nameCol >= 0 ? String(row[nameCol] || '').trim() : '',
+        tags: tagsCol >= 0 ? cleanTags(row[tagsCol]) : [],
+        vendor: vendorCol >= 0 ? String(row[vendorCol] || '').trim() : ''
+      };
+    }
+    if (Object.keys(hosts).length === 0) return fail(res, 'No valid rows found in the CSV');
+    const state = await hostdb.setAllhosts(hosts);
+    if (state instanceof Error || state.error) return fail(res, 'Error importing hosts');
+    return ok(res, ['Imported', `${Object.keys(hosts).length} host(s) imported, ${skipped} row(s) skipped`]);
+  } catch (error) {
+    logger.error('/api/importcsv:', error);
+    return fail(res, 'Unable to parse the CSV file');
   }
 });
 
@@ -429,17 +687,25 @@ function scheduledScan() { // Function to perform full subnet network scan
     return;
   }
   logger.log('scheduledScan: Starting scheduled full network scan');
-  runScan('subnet', 'portscan', { ports: options.get('NMAP_PORTS'), udpports: options.get('NMAP_UDP_PORTS'), speed: options.get('NMAP_SPEED') });
+  runScan('subnet', 'portscan', {
+    ports: options.get('NMAP_PORTS'),
+    udpports: options.get('NMAP_UDP_PORTS'),
+    speed: options.get('NMAP_SPEED'),
+    servicedetect: options.get('SERVICE_DETECT')
+  });
 }
 
 async function appInit() { // main function that loads parameters and starts everything else
   logger.log('Starting homenetmon application version ' + VERSION + ' on ' + process.platform);
+  logger.log('Authentication is ' + (auth.enabled ? 'ENABLED' : 'disabled'));
+  if (notify.enabled) logger.log('Notifications: ' + notify.channels.join(', '));
   if (options.get('NMAP_CRON_ENABLE') == 1) {
     nmapCron.start();
     logger.log('Scheduling next automatic full network scan on ' + nmapCron.nextDates().toString());
   }
   else logger.log('Scheduled network scan is disabled');
   await hostdb.setparamAll('scanning', 0); //reset scanning status of all hosts in DB
+  mon.start();
   logger.debug('Starting HTTP server on port ' + options.get('HTTPport'));
   const serverHTTP = http.createServer(app).listen(options.get('HTTPport'), (err) => {
     if (err) {
@@ -449,6 +715,9 @@ async function appInit() { // main function that loads parameters and starts eve
     }
     logger.log('HTTP server started: http://' + (netscan.localprimaryip || 'localhost') + ':' + options.get('HTTPport') + '/');
   });
+  if (String(options.get('SCAN_ON_START')) === '1') {
+    setTimeout(() => { if (!scanBusy()) runScan('subnet', 'discovery', { ports: 0 }); }, 3000);
+  }
   return serverHTTP;
 }
 
@@ -461,6 +730,7 @@ function appShutdown() { //function to gracefully shutdown the app
   force.unref();
   (async () => {
     try {
+      mon.stop();
       if (netscan.isScanning()) await netscan.abortScan();
       nmapCron.stop();
       await hostdb.syncDB();

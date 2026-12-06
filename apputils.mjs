@@ -99,6 +99,36 @@ class appUtils {
         return '-p ' + parts.join(',');
     }
 
+    // Minimal RFC4180 CSV parser (quoted fields, doubled quotes, CRLF/LF).
+    parseCSV(text) {
+        const rows = [];
+        let row = [];
+        let field = '';
+        let quoted = false;
+        const src = String(text || '').replace(/^\uFEFF/, '');
+        for (let i = 0; i < src.length; i++) {
+            const ch = src[i];
+            if (quoted) {
+                if (ch === '"') {
+                    if (src[i + 1] === '"') { field += '"'; i++; }
+                    else quoted = false;
+                } else field += ch;
+            } else if (ch === '"') {
+                quoted = true;
+            } else if (ch === ',') {
+                row.push(field); field = '';
+            } else if (ch === '\n') {
+                row.push(field); field = '';
+                if (row.length > 1 || row[0] !== '') rows.push(row);
+                row = [];
+            } else if (ch === '\r') {
+                // ignore, handled by \n
+            } else field += ch;
+        }
+        if (field !== '' || row.length > 0) { row.push(field); if (row.length > 1 || row[0] !== '') rows.push(row); }
+        return rows;
+    }
+
     combineConsecutiveNumbers(numbers) { // Combines array of numbers into consecutive ranges sorted ascending
         numbers.sort((a, b) => a - b); // Sort the numbers in ascending order
         let ranges = [];

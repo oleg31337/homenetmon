@@ -7,19 +7,43 @@ services:
       tags:
         - "homenetmon:latest"
     restart: unless-stopped
-    cap_add: ["ALL"]
+    # nmap needs raw sockets; NET_ADMIN lets it read the ARP/neighbour tables.
+    # This replaces the old cap_add: ALL and the app itself runs as "node".
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+      - NET_BIND_SERVICE
     volumes:
-      - homenetmon-data:/data
+      - homenetmon-app:/data
+      # previous releases kept app-options.json next to the redis dump in the
+      # shared volume; the entry point copies it over once, then it is unused
+      - homenetmon-data:/legacy:ro
     network_mode: host
     environment:
-      - DEBUG=true
       - DATA_PATH=/data
+      - LEGACY_DATA_PATH=/legacy
+      - DEBUG=${DEBUG:-false}
+      # --- optional single-password login (see .env.example) ---
+      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:-}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      # --- optional notifications ---
+      - NOTIFY_WEBHOOK_URL=${NOTIFY_WEBHOOK_URL:-}
+      - NOTIFY_ZABBIX_SERVER=${NOTIFY_ZABBIX_SERVER:-}
+      - NOTIFY_ZABBIX_HOST=${NOTIFY_ZABBIX_HOST:-}
+      - NOTIFY_ZABBIX_KEY=${NOTIFY_ZABBIX_KEY:-}
+      - NOTIFY_SMTP_HOST=${NOTIFY_SMTP_HOST:-}
+      - NOTIFY_SMTP_PORT=${NOTIFY_SMTP_PORT:-}
+      - NOTIFY_SMTP_SECURE=${NOTIFY_SMTP_SECURE:-}
+      - NOTIFY_SMTP_USER=${NOTIFY_SMTP_USER:-}
+      - NOTIFY_SMTP_PASS=${NOTIFY_SMTP_PASS:-}
+      - NOTIFY_EMAIL_FROM=${NOTIFY_EMAIL_FROM:-}
+      - NOTIFY_EMAIL_TO=${NOTIFY_EMAIL_TO:-}
 
   homenetmon-redis:
     image: redis:latest
     container_name: homenetmon-redis
     restart: unless-stopped
-    #network_mode: host
     volumes:
       - homenetmon-data:/data
     command: redis-server --save 60 1 --port 30451 --dbfilename redis.rdb --dir /data
@@ -28,3 +52,4 @@ services:
 
 volumes:
   homenetmon-data:
+  homenetmon-app:

@@ -1,20 +1,21 @@
-import ping from 'ping';
 import gw from 'default-gateway';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
-import { exec, spawn } from 'child_process';
-import { parseString } from 'xml2js';
-import { createRequire } from 'module'; // only needed for dnssd2 as it is outdated
+import dgram from 'dgram';
+import { exec, execSync, spawn } from 'child_process';
+import { fileURLToPath } from 'url';
+import { parseStringPromise } from 'xml2js';
 import appLogger from './applogger.mjs'; //logging class
 import appOptions from './appoptions.mjs'; //options class
 import appUtils from './apputils.mjs'; //utility functions
+import mdnsBrowse from './mdns.mjs';
 
-const require = createRequire(import.meta.url); // this is only used to correctly import dnssd2.
-const dnssd = require('dnssd2'); // using old syntax to import dnssd2 as it is outdated
 const options = new appOptions(); //define options class
 const logger = new appLogger(); // define logger class
 const utils = new appUtils(); //define utils class
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Locations where nmap keeps its service frequency table (used to build -p lists).
 const SERVICES_FILES = [
@@ -25,27 +26,39 @@ const SERVICES_FILES = [
     path.join(path.dirname(process.execPath), 'nmap-services')
 ].filter(Boolean);
 
+// MAC prefix -> vendor table shipped with nmap. nmap only reports a vendor for
+// hosts it discovered via ARP, this fills the gap for the rest.
+const OUI_FILES = [
+    '/usr/share/nmap/nmap-mac-prefixes',
+    '/usr/local/share/nmap/nmap-mac-prefixes',
+    '/opt/homebrew/share/nmap/nmap-mac-prefixes'
+];
+
 class netScanner {
     #nmapruntime = null;
     #sweepRuntime = null;
     #servicesDB = { tcp: {}, udp: {} }; //database of TCP/UDP services with descriptions
     #portTable = null; // [{port, freq, proto}] sorted by frequency
+    #oui = null; // Map 'AABBCC' -> vendor
+    #neighCache = null; // memoised IPv6 neighbour table
     lastscan = null;
     lastsweep = 0;
     localip = [];
     localmac = [];
     localsubnet = [];
+    localipv6 = [];
     localprimaryip = '';
     localprimarysubnet = '';
 
     constructor() {
         this.getLocalIPs(); // populate global class properties
         try {
-            this.#servicesDB = JSON.parse(fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'services-db.json'), 'utf8'));
+            this.#servicesDB = JSON.parse(fs.readFileSync(path.join(__dirname, 'services-db.json'), 'utf8'));
         } catch (error) {
-            logger.error('netScanner: unable to load services-db.json, service descriptions will be empty', error);
+            logger.error('netScanner: unable to load services-db.json, service descriptions will be empty', error.message || error);
         }
         this.#portTable = this.#loadPortTable();
+        this.#oui = this.#loadOUI();
         logger.debug('netFunctions class initialized');
     }
 
@@ -67,7 +80,7 @@ class netScanner {
                     return table;
                 }
             } catch (error) {
-                logger.error(`netScanner: cannot read nmap services file ${file}`, error);
+                logger.error(`netScanner: cannot read nmap services file ${file}`, error.message || error);
             }
         }
         logger.error('netScanner: nmap services table not found, falling back to a built-in port list');
@@ -92,6 +105,39 @@ class netScanner {
     }
 
     // ---------------------------------------------------------------------
+    // OUI vendors
+    // ---------------------------------------------------------------------
+    #loadOUI() {
+        const map = new Map();
+        for (const file of OUI_FILES) {
+            try {
+                if (!fs.existsSync(file)) continue;
+                for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+                    if (!line || line.startsWith('#')) continue;
+                    const idx = line.indexOf(' ');
+                    if (idx < 6) continue;
+                    const prefix = line.slice(0, idx).trim().toUpperCase();
+                    const vendor = line.slice(idx).trim();
+                    if (prefix.length === 6 && vendor) map.set(prefix, vendor);
+                }
+                if (map.size > 0) {
+                    logger.debug(`netScanner: loaded ${map.size} vendor prefixes from ${file}`);
+                    break;
+                }
+            } catch (error) {
+                logger.debug('netScanner: cannot read vendor table ' + file, error.message || error);
+            }
+        }
+        return map;
+    }
+
+    vendorFor(mac) {
+        if (!this.#oui || !mac) return '';
+        const prefix = String(mac).replace(/[^0-9a-fA-F]/g, '').slice(0, 6).toUpperCase();
+        return this.#oui.get(prefix) || '';
+    }
+
+    // ---------------------------------------------------------------------
     // Reachability
     // ---------------------------------------------------------------------
     async pingHost(ipaddr) { //ping with ICMP, if fails try ARP
@@ -103,19 +149,23 @@ class netScanner {
             }
             return latency;
         } catch (err) {
-            logger.error(`pingHost: Error pinging ${ipaddr}`, err);
+            logger.error(`pingHost: Error pinging ${ipaddr}`, err.message || err);
             return -1;
         }
     }
 
+    // ICMP echo via nping (already a hard requirement, no extra node module)
     async pingICMP(ipaddr) {
-        try {
-            const response = await ping.promise.probe(ipaddr, { timeout: 1, min_reply: 1 });
-            if (response.alive) return parseFloat(response.max);
-            return -1;
-        } catch (err) {
-            return -1;
-        }
+        return new Promise((resolve) => {
+            exec(`nping --privileged --icmp -c 2 --rate 20 ${ipaddr}`, { timeout: 8000 }, (error, stdout) => {
+                const out = String(stdout || '');
+                const m = out.match(/RCVD \((\d+\.\d+)s\)/);
+                if (m) return resolve(parseFloat(m[1]) * 1000);
+                const alt = out.match(/RCVD.*?(\d+\.\d+)\s*ms/);
+                if (alt) return resolve(parseFloat(alt[1]));
+                resolve(-1);
+            });
+        });
     }
 
     async pingArp(ipaddr) { // returns latency and mac address of the pinged IP in an object {latency:xxx,mac:xxx}
@@ -125,16 +175,14 @@ class netScanner {
                 return resolve({ latency: -1, mac: null });
             }
             const npingcmd = options.get('NPING_CMD') + ' ' + ipaddr;
-            exec(npingcmd, { timeout: 20000 }, (error, stdout, stderr) => {
-                const regex = /RCVD \((\d+\.\d+)s\) ARP reply (?:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}) is at )?(([0-9A-Fa-f]{2}[:]){5}([0-9A-Fa-f]{2}))[^\n]*/;
+            exec(npingcmd, { timeout: 20000 }, (error, stdout) => {
+                const regex = /RCVD \((\d+\.\d+)s\) ARP reply (?:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}) is at )?(([0-9A-Fa-f]{2}[:]){5}([0-9A-Fa-f]{2}))/;
                 if (error) {
                     logger.debug(`Ping ARP: error ${ipaddr}`, error.message);
                     return resolve({ latency: -1, mac: null });
                 }
                 const match = (stdout.toString()).match(regex);
-                if (match) {
-                    return resolve({ latency: parseFloat(match[1]), mac: match[3] });
-                }
+                if (match) return resolve({ latency: parseFloat(match[1]), mac: match[3] });
                 resolve({ latency: -1, mac: null });
             });
         });
@@ -149,7 +197,7 @@ class netScanner {
             for (const line of raw) {
                 const f = line.trim().split(/\s+/);
                 if (f.length < 4) continue;
-                const [ipaddr, hwtype, flags, mac] = f;
+                const [ipaddr, hwtype, , mac] = f;
                 if (hwtype === '0x0' || !utils.validateIPaddress(ipaddr)) continue;
                 if (!utils.validateMac(mac) || mac === '00:00:00:00:00:00') continue;
                 hosts[mac.toLowerCase()] = { ipaddr: ipaddr, mac: mac.toLowerCase() };
@@ -158,6 +206,31 @@ class netScanner {
             logger.debug('readArpTable: /proc/net/arp is not available', error.message);
         }
         return hosts;
+    }
+
+    // IPv6 addresses from the kernel neighbour table: MAC -> address. A cheap way
+    // to show device IPv6 addresses without sweeping a /64. Memoised because it
+    // runs once per scan fragment and execSync would otherwise block the loop.
+    readNeighbour6() {
+        if (this.#neighCache && Date.now() - this.#neighCache.t < 5000) return this.#neighCache.data;
+        const byMac = {};
+        if (String(options.get('IPV6_ENABLE')) === '0') return byMac;
+        try {
+            const out = execSync('ip -6 neigh show', { timeout: 3000 }).toString();
+            for (const line of out.split('\n')) {
+                const m = line.trim().match(/^([0-9a-fA-F:]+)\s+dev\s+\S+(?:\s+lladdr\s+(([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}))?/);
+                if (!m) continue;
+                const addr = m[1];
+                const mac = (m[2] || '').toLowerCase();
+                if (!mac || !utils.validateMac(mac)) continue;
+                if (/^fe80:/i.test(addr) || addr === '::1') continue;
+                if (!byMac[mac]) byMac[mac] = addr;
+            }
+        } catch (error) {
+            logger.debug('readNeighbour6: unavailable', error.message);
+        }
+        this.#neighCache = { t: Date.now(), data: byMac };
+        return byMac;
     }
 
     // ---------------------------------------------------------------------
@@ -179,7 +252,15 @@ class netScanner {
         return this.#sweepRuntime != null && this.#sweepRuntime.exitCode === null && this.#sweepRuntime.signalCode === null;
     }
 
-    #nmapRun(nmapcmd, role = 'scan') {
+    /**
+     * Run nmap.
+     * @param {string|string[]} nmapcmd command line
+     * @param {{role?:string, onHost?:function}} opts
+     *   onHost(hostObjects) fires while the scan is still running, once for every
+     *   complete <host> element in the XML stream (progressive results, and an
+     *   aborted scan keeps what it already found).
+     */
+    #nmapRun(nmapcmd, { role = 'scan', onHost = null } = {}) {
         return new Promise((resolve, reject) => {
             const args = Array.isArray(nmapcmd) ? nmapcmd : nmapcmd.split(' ').filter(a => a.length > 0);
             const command = args.shift();
@@ -193,8 +274,10 @@ class netScanner {
             else this.#sweepRuntime = child;
 
             let stdout = '';
+            let buffer = '';
             let stderr = '';
             let finished = false;
+            let streaming = Promise.resolve();
             const done = (fn, value) => {
                 if (finished) return;
                 finished = true;
@@ -202,7 +285,7 @@ class netScanner {
                 fn(value);
             };
 
-            const timeoutMs = (options.get('NMAP_TIMEOUT') || 3600) * 1000;
+            const timeoutMs = (parseInt(options.get('NMAP_TIMEOUT'), 10) || 3600) * 1000;
             const timeout = setTimeout(() => {
                 logger.error('nmapRun: nmap execution timed out');
                 try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -210,8 +293,30 @@ class netScanner {
             }, timeoutMs);
 
             child.stdout.on('data', (data) => {
-                stdout += data;
-                if (process.env.DEBUG === 'true') logger.debug(data.toString().trim());
+                const text = data.toString();
+                stdout += text;
+                if (!onHost) {
+                    if (process.env.DEBUG === 'true') logger.debug(text.trim());
+                    return;
+                }
+                buffer += text;
+                let start;
+                while ((start = buffer.indexOf('<host ')) !== -1) {
+                    const end = buffer.indexOf('</host>', start);
+                    if (end === -1) break;
+                    const fragment = buffer.slice(start, end + 7);
+                    buffer = buffer.slice(end + 7);
+                    streaming = streaming.then(async () => {
+                        try {
+                            const parsed = await parseStringPromise(`<nmaprun>${fragment}</nmaprun>`, { attrkey: 'p', charkey: 't', explicitArray: true });
+                            const hosts = this.#parseHostsXml(parsed, { arp: this.readArpTable(), mdns: {} });
+                            if (hosts.length > 0 && typeof onHost === 'function') await onHost(hosts);
+                        } catch (error) {
+                            logger.debug('nmapRun: skipping unparsable host fragment', error.message || error);
+                        }
+                    }).catch(() => { });
+                }
+                if (buffer.length > 65536) buffer = buffer.slice(-4096);
             });
 
             child.stderr.on('data', (data) => {
@@ -224,7 +329,10 @@ class netScanner {
                 done(reject, error);
             });
 
-            child.on('exit', (code) => {
+            child.on('exit', async (code) => {
+                // let pending fragments finish, but never stall the scan on a
+                // slow/failed database write
+                await Promise.race([streaming.catch(() => { }), new Promise((resolve) => setTimeout(resolve, 5000))]);
                 if (code !== 0) {
                     if (code == null || code == 143 || code == 137 || code == 130) {
                         logger.debug('nmapRun: nmap was killed');
@@ -236,14 +344,14 @@ class netScanner {
                 if (process.env.DEBUG === 'true') {
                     try { fs.writeFileSync(path.join(process.env.DATA_PATH || '', 'nmap-output.xml'), stdout.toString()); } catch { /* ignore */ }
                 }
-                parseString(stdout, { attrkey: 'p', charkey: 't', explicitArray: true }, (err, result) => {
-                    if (err) {
-                        logger.error('nmapRun: Error converting nmap results to JSON: ' + err);
-                        return done(reject, err);
-                    }
+                try {
+                    const result = await parseStringPromise(stdout, { attrkey: 'p', charkey: 't', explicitArray: true });
                     logger.debug('nmapRun: nmap scan finished.');
                     done(resolve, result);
-                });
+                } catch (error) {
+                    logger.error('nmapRun: Error converting nmap results to JSON: ' + error);
+                    done(reject, error);
+                }
             });
             logger.debug('nmapRun: nmap started with pid: ' + child.pid);
         });
@@ -266,17 +374,23 @@ class netScanner {
     // ---------------------------------------------------------------------
     // Scans
     // ---------------------------------------------------------------------
-    async portScan(ipaddr, type, opts) { //Function to perform port scanning. Parameters: ip,type('portscan'|'discovery'). Returns parsed hosts
+    /**
+     * @param {string} ipaddr ip, 'subnet' or cidr
+     * @param {string} type 'portscan' | 'discovery'
+     * @param {object} opts {speed, ports, udpports, servicedetect}
+     * @param {{onHosts?:function}} hooks called with freshly parsed hosts during the scan
+     */
+    async portScan(ipaddr, type, opts, hooks = {}) {
         if (typeof (opts) == 'undefined' || opts === null) {
             opts = { speed: options.get('NMAP_SPEED'), ports: options.get('NMAP_PORTS') };
         }
         if (typeof (opts.ports) == 'undefined') opts.ports = options.get('NMAP_PORTS');
         if (typeof (opts.speed) == 'undefined') opts.speed = options.get('NMAP_SPEED');
         if (typeof (opts.udpports) == 'undefined') opts.udpports = options.get('NMAP_UDP_PORTS');
+        if (typeof (opts.servicedetect) == 'undefined') opts.servicedetect = options.get('SERVICE_DETECT');
 
         let scanscope = 'host'; // single host scope by default
         let nmapcmd;
-        let portarg = null;
 
         if (parseInt(opts.ports, 10) === 0) type = 'discovery';
         if (type === 'discovery') { //fast host discovery scan
@@ -287,9 +401,10 @@ class netScanner {
         } else {
             type = 'portscan';
             nmapcmd = options.get('NMAP_CMD_SCAN') + ' -T' + opts.speed;
-            portarg = this.buildPortArgument(opts.ports, opts.udpports);
+            const portarg = this.buildPortArgument(opts.ports, opts.udpports);
             if (portarg) nmapcmd += ' ' + portarg;
             if (parseInt(opts.udpports, 10) <= 0) nmapcmd = nmapcmd.replace(/\s-sU\b/g, '');
+            if (String(opts.servicedetect) === '1' || opts.servicedetect === true) nmapcmd += ' -sV --version-light';
             if (typeof (ipaddr) != 'undefined' && ipaddr == 'subnet') { //full subnet scan
                 ipaddr = options.get('SUBNET');
                 scanscope = 'subnet';
@@ -306,9 +421,16 @@ class netScanner {
             logger.debug('portScan: mdns scan failed', error.message || error);
             return {};
         });
+
+        const onHost = async (hosts) => {
+            if (typeof hooks.onHosts === 'function') {
+                try { await hooks.onHosts(hosts); } catch (error) { logger.debug('portScan: onHosts hook failed', error.message || error); }
+            }
+        };
+
         let nmapout;
         try {
-            nmapout = await this.#nmapRun(nmapcmd + ' ' + ipaddr, 'scan');
+            nmapout = await this.#nmapRun(nmapcmd + ' ' + ipaddr, { role: 'scan', onHost: hooks.onHosts ? onHost : null });
         } catch (error) {
             await mdnsPromise;
             throw error;
@@ -325,89 +447,45 @@ class netScanner {
     }
 
     // Fast reachability sweep. Returns hosts keyed by mac with ipaddr, mac,
-    // vendor and latency. Used by /api/pingall and merged into every scan so
-    // devices that answer ARP but not ICMP are still discovered.
-    async sweepDiscovery() {
+    // vendor and latency. Used by the monitor loop.
+    async sweepDiscovery({ mdns = false } = {}) {
         if (this.isScanning()) return { hosts: {}, mdns: {} };
-        const started = Date.now();
-        const arp = this.readArpTable();
-        const mdnsPromise = this.mdnsScan(3000).catch(() => ({}));
+        const arpBefore = this.readArpTable();
+        const mdnsPromise = mdns ? this.mdnsScan(3000).catch(() => ({})) : Promise.resolve({});
         let nmapHosts = [];
         try {
             const cmd = options.get('NMAP_CMD_SWEEP') + ' ' + options.get('SUBNET');
-            const out = await this.#nmapRun(cmd, 'sweep');
-            nmapHosts = this.#parseHostsXml(out, {}, {});
+            const out = await this.#nmapRun(cmd, { role: 'sweep' });
+            nmapHosts = this.#parseHostsXml(out, { arp: arpBefore, mdns: {} });
         } catch (error) {
             logger.error('sweepDiscovery: nmap sweep failed, using arp table only', error.message || error);
         }
-        const mdns = await mdnsPromise;
+        const mdnsData = await mdnsPromise;
+        const arp = this.readArpTable();
         const hosts = {};
         for (const host of nmapHosts) {
             if (!host.mac || host.mac === 'unknown') continue;
             hosts[host.mac] = host;
         }
-        for (const [mac, entry] of Object.entries(arp)) {
-            if (!hosts[mac]) hosts[mac] = { ipaddr: entry.ipaddr, mac: mac, latency: -1, vendor: '' };
+        for (const [mac, entry] of Object.entries(Object.assign({}, arpBefore, arp))) {
+            if (!hosts[mac]) hosts[mac] = { ipaddr: entry.ipaddr, mac: mac, latency: -1, vendor: this.vendorFor(mac) };
+        }
+        for (const host of Object.values(hosts)) {
+            const info = mdnsData[host.ipaddr];
+            if (info && info.name) {
+                host.mdnsname = host.mdnsname || info.name;
+                host.mdnshostname = host.mdnshostname || info.host || '';
+            }
         }
         this.lastsweep = Date.now();
-        return { hosts: hosts, mdns: mdns, elapsed: Date.now() - started };
+        return { hosts, mdns: mdnsData };
     }
 
     // ---------------------------------------------------------------------
     // mDNS discovery
     // ---------------------------------------------------------------------
     async mdnsScan(scantime = 4000) {
-        return new Promise((resolve) => {
-            const services = [];
-            const childBrowsers = [];
-            let finished = false;
-            const finish = () => {
-                if (finished) return;
-                finished = true;
-                try { browser.stop(); } catch { /* ignore */ }
-                for (const b of childBrowsers) { try { b.stop(); } catch { /* ignore */ } }
-                const hosts = {};
-                const regex_square = /\s*\[.*?\]\s*/g;
-                const regex_dot = /\.$/;
-                const regex_colon = /:.*/g;
-                for (const service of services) {
-                    if (!service || !Array.isArray(service.addresses)) continue;
-                    for (const address of service.addresses) {
-                        if (!utils.validateIPaddress(String(address))) continue;
-                        hosts[address] = hosts[address] || {};
-                        hosts[address].name = (service.name || '').replace(regex_square, '').replace(regex_colon, '').trim();
-                        hosts[address].host = (service.host || '').replace(regex_dot, '').trim();
-                    }
-                }
-                logger.debug(`mDNS scan complete. found ${Object.keys(hosts).length} hosts`);
-                resolve(hosts);
-            };
-            let browser;
-            try {
-                browser = dnssd.Browser(dnssd.all(), { interface: this.localprimaryip, resolve: true })
-                    .on('serviceUp', (service) => {
-                        services.push(service);
-                        // resolve the concrete service to get addresses
-                        let sub = null;
-                        try {
-                            const kind = service.protocol === 'udp' ? dnssd.udp : dnssd.tcp;
-                            sub = dnssd.Browser(kind(service.name), { interface: this.localprimaryip, resolve: true })
-                                .on('serviceUp', (s) => services.push(s))
-                                .on('error', () => { });
-                            childBrowsers.push(sub);
-                            sub.start();
-                        } catch { /* ignore */ }
-                    })
-                    .on('error', (err) => {
-                        logger.debug(`mdnsScan: ${err}`);
-                    });
-                browser.start();
-            } catch (error) {
-                logger.error('mdnsScan: unable to start mDNS browser', error.message || error);
-                return finish();
-            }
-            setTimeout(finish, scantime);
-        });
+        return mdnsBrowse({ timeout: scantime });
     }
 
     // ---------------------------------------------------------------------
@@ -421,13 +499,13 @@ class netScanner {
         return null;
     }
 
-    #parseHostsXml(data, arp, mdns) {
+    #parseHostsXml(data, { arp = {}, mdns = {} } = {}) {
         const hosts = [];
         const nodes = (data && data.nmaprun && data.nmaprun.host) || [];
         for (const node of nodes) {
             try {
-                const ipaddr = this.#attr(node, 'ipv4') || this.#attr(node, 'ipv6');
-                if (!ipaddr) continue;
+                const ipaddr = this.#attr(node, 'ipv4');
+                if (!ipaddr) continue; // IPv6-only hosts cannot be tracked by MAC reliably
                 let mac = this.#attr(node, 'mac');
                 let vendor = '';
                 const macnode = (node.address || []).find(a => a && a.p && a.p.addrtype === 'mac');
@@ -443,6 +521,7 @@ class netScanner {
                 }
                 if (!mac || !utils.validateMac(mac)) continue;
                 mac = mac.toLowerCase();
+                if (!vendor) vendor = this.vendorFor(mac);
 
                 let latency = -1;
                 if (node.times && node.times[0] && node.times[0].p && node.times[0].p.srtt) {
@@ -455,7 +534,6 @@ class netScanner {
                     const name = String((hn && hn.p && hn.p.name) || hn.t || '').trim();
                     if (name.length >= 3) dnsnames.push(name);
                 }
-                // nmap puts the reverse dns name into the <hostname> element
                 if (dnsnames.length === 0 && node.hostnames && node.hostnames[0]) {
                     const n = String(node.hostnames[0].t || '').trim();
                     if (n.length >= 3) dnsnames.push(n);
@@ -480,7 +558,7 @@ class netScanner {
 
                 let mdnsname = '', mdnshostname = '';
                 if (mdns && mdns[ipaddr] && mdns[ipaddr].name) {
-                    mdnsname = mdns[ipaddr].name;
+                    mdnsname = String(mdns[ipaddr].name).replace(/\s*\[[^\]]*\]\s*/g, ' ').trim();
                     mdnshostname = mdns[ipaddr].host || '';
                 }
 
@@ -493,7 +571,15 @@ class netScanner {
                         const state = (p.state && p.state[0] && p.state[0].p && p.state[0].p.state) || '';
                         if (state !== 'open') continue;
                         const service = (this.#servicesDB[protocol] && this.#servicesDB[protocol][portid]) || { name: '', desc: '' };
-                        ports[protocol][portid] = { name: service.name || '', desc: service.desc || '' };
+                        const entry = { name: service.name || '', desc: service.desc || '' };
+                        const svc = p.service && p.service[0] && p.service[0].p;
+                        if (svc) {
+                            if (svc.name && !entry.name) entry.name = String(svc.name);
+                            if (svc.product) entry.product = String(svc.product);
+                            if (svc.version) entry.version = String(svc.version);
+                            if (svc.extrainfo) entry.extrainfo = String(svc.extrainfo);
+                        }
+                        ports[protocol][portid] = entry;
                     } catch { /* skip malformed port */ }
                 }
                 const host = {
@@ -522,11 +608,12 @@ class netScanner {
         const parsedhosts = { hosts: {}, stats: {} };
         try {
             const arp = data.arp || {};
-            const hostlist = this.#parseHostsXml(data, arp, data.mdnshosts || {});
+            const hostlist = this.#parseHostsXml(data, { arp, mdns: data.mdnshosts || {} });
 
             // merge devices that only answered mDNS or ARP and are not in the nmap report
             if (data.scantype === 'discovery' && data.mdnshosts) {
                 for (const [ipaddr, info] of Object.entries(data.mdnshosts)) {
+                    if (!utils.validateIPaddress(ipaddr)) continue; // IPv4 only in this merge
                     if (hostlist.some(h => h.ipaddr === ipaddr)) continue;
                     let mac = null;
                     for (const entry of Object.values(arp)) {
@@ -536,14 +623,12 @@ class netScanner {
                     if (hostlist.some(h => h.mac === mac)) continue;
                     hostlist.push({
                         ipaddr: ipaddr, mac: mac, dnsnames: [], netbiosname: '',
-                        mdnsname: info.name || '', mdnshostname: info.host || '', vendor: '',
+                        mdnsname: info.name || '', mdnshostname: info.host || '', vendor: this.vendorFor(mac),
                         latency: -1, lastseen: Date.now(), lastscanned: Date.now(), scanning: 0
                     });
                 }
             }
-            for (const host of hostlist) {
-                parsedhosts.hosts[host.mac] = host;
-            }
+            for (const host of hostlist) parsedhosts.hosts[host.mac] = host;
 
             const runstats = data.nmaprun && data.nmaprun.runstats && data.nmaprun.runstats[0];
             parsedhosts.stats = {
@@ -571,6 +656,44 @@ class netScanner {
     }
 
     // ---------------------------------------------------------------------
+    // Wake on LAN
+    // ---------------------------------------------------------------------
+    async sendWol(mac) {
+        const clean = String(mac).replace(/[^0-9a-fA-F]/g, '');
+        if (clean.length !== 12) throw new Error('invalid MAC address');
+        const macBuf = Buffer.from(clean, 'hex');
+        const packet = Buffer.alloc(6 + 16 * 6, 0xff);
+        for (let i = 0; i < 16; i++) macBuf.copy(packet, 6 + i * 6);
+
+        const targets = new Set(['255.255.255.255']);
+        for (const cidr of this.localsubnet) {
+            const [base, bitsStr] = cidr.split('/');
+            const bits = parseInt(bitsStr, 10);
+            if (!Number.isFinite(bits)) continue;
+            const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+            targets.add(utils.int2ip(((utils.ip2int(base) | (~mask >>> 0)) >>> 0)));
+        }
+        const results = [];
+        for (const target of targets) {
+            const sent = await new Promise((resolve) => {
+                const socket = dgram.createSocket('udp4');
+                let done = false;
+                const finish = (ok) => { if (done) return; done = true; try { socket.close(); } catch { /* ignore */ } resolve(ok); };
+                socket.once('error', () => finish(false));
+                socket.bind(() => {
+                    try {
+                        socket.setBroadcast(true);
+                        socket.send(packet, 0, packet.length, 9, target, (err) => finish(!err));
+                    } catch { finish(false); }
+                });
+                setTimeout(() => finish(false), 1500);
+            });
+            results.push({ target, ok: sent });
+        }
+        return results;
+    }
+
+    // ---------------------------------------------------------------------
     // Local interfaces
     // ---------------------------------------------------------------------
     getLocalIPs() { // Function to get local IP addressese and corresponding MAC addresses and update global variables.
@@ -578,9 +701,15 @@ class netScanner {
         this.localip = [];
         this.localmac = [];
         this.localsubnet = [];
+        this.localipv6 = [];
         for (const name of Object.keys(interfaces)) {
             for (const iface of interfaces[name]) {
-                if (iface.internal || iface.family !== 'IPv4') continue;
+                if (iface.internal) continue;
+                if (iface.family === 'IPv6') {
+                    if (!/^fe80:/i.test(iface.address)) this.localipv6.push(iface.address);
+                    continue;
+                }
+                if (iface.family !== 'IPv4') continue;
                 this.localip.push(iface.address);
                 this.localmac.push((iface.mac || '').toLowerCase());
                 const netmaskbits = parseInt((iface.cidr || '').split('/')[1], 10) || 24;

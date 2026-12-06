@@ -28,7 +28,7 @@
 <div class="toolbar">
     <div class="searchbox" id="searchBox">
         <i class="search icon"></i>
-        <input id="searchInput" type="text" placeholder="Filter hosts, IPs, vendors, ports…" autocomplete="off">
+        <input id="searchInput" type="text" placeholder="Filter hosts, IPs, vendors, ports, tags…" autocomplete="off">
         <button id="searchClear" title="Clear filter">&times;</button>
     </div>
     <div class="chips" id="filterChips">
@@ -36,9 +36,20 @@
         <button class="chip" data-filter="online">Online</button>
         <button class="chip" data-filter="offline">Offline</button>
         <button class="chip" data-filter="ports">With ports</button>
+        <button class="chip" data-filter="archived">Archived</button>
     </div>
     <div class="spacer"></div>
     <div class="lastscan" id="lastScanLabel"></div>
+</div>
+
+<div class="bulkbar hidden" id="bulkBar">
+    <span id="bulkCount">0 selected</span>
+    <button class="btn small" data-bulk="scan"><i class="sync alternate icon"></i>Scan ports</button>
+    <button class="btn small" data-bulk="wake"><i class="plug icon"></i>Wake on LAN</button>
+    <button class="btn small" data-bulk="tag"><i class="tag icon"></i>Tag…</button>
+    <button class="btn small" data-bulk="archive"><i class="archive icon"></i>Archive</button>
+    <button class="btn small danger" data-bulk="delete"><i class="trash alternate icon"></i>Delete</button>
+    <button class="btn small ghost" data-bulk="clear"><i class="x icon"></i>Clear</button>
 </div>
 
 <div class="scanbanner hidden" id="scanBanner">
@@ -57,7 +68,21 @@
     </div>
 </main>
 
+<aside class="drawer hidden" id="drawer"></aside>
+
 <footer id="footer"></footer>
+
+<div class="login hidden" id="login">
+    <form class="loginbox" id="loginForm" autocomplete="on">
+        <img src="/images/appicon.png" alt="">
+        <h2>homenetmon</h2>
+        <p>This dashboard is password protected.</p>
+        <input type="password" id="loginPassword" name="password" placeholder="Password"
+               autocomplete="current-password" required>
+        <button class="btn primary" type="submit" id="loginBtn">Sign in</button>
+        <div class="loginerror" id="loginError"></div>
+    </form>
+</div>
 
 <div class="ui modal" id="modal"></div>
 <div id="toasts"></div>

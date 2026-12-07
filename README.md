@@ -54,7 +54,8 @@ Available options are:
    The port list is generated from nmap's own services table and passed to nmap with `-p`, so it works with every nmap build.
    By default the top 1000 TCP ports are used. 65535 means every port, which is very slow.
  * NMAP_UDP_PORTS: Number of top UDP ports to scan, 20 by default. UDP scanning is much slower than TCP; set it to 0 to disable UDP entirely.
- * NMAP_TIMEOUT: Kill a single nmap run after this many seconds (default 3600).
+ * NMAP_TIMEOUT: Hard wall clock limit for a single nmap run, in seconds. 0 (the default) means no limit: a long scan runs until nmap finishes.
+ * NMAP_IDLE_TIMEOUT: Stop a scan only when nmap made no progress for this many seconds (default 900). Progress means output **or** CPU time: a big scan can be silent for minutes while it works through ports, and that is not a hang. Only an nmap that neither prints nor burns CPU is killed.
  * NMAP_CMD_SCAN: nmap command line used for full port scans. Do not change unless you know what you are doing.
  * NMAP_CMD_SWEEP: nmap command line used for fast discovery (host up detection). Do not change unless you know what you are doing.
  * NPING_CMD: nping command line used for ARP ping. Do not change unless you know what you are doing.
@@ -147,6 +148,7 @@ volumes:
 ## Scanning notes
  * Select-all (header checkbox or the "Select all" button in the selection bar) plus Delete empties the database; the confirmation offers to start a fresh discovery scan immediately, so a clean rebuild is one click, and it asks before deleting anything.
  * A fast discovery sweep never removes hosts and never clears recorded ports: it only writes the fields it actually saw.
+ * Long scans are never cut short: there is no wall clock limit by default, and nmap is stopped only when it stops making progress entirely — no output **and** no CPU time for 15 minutes. Both limits are adjustable under Settings → Scan timeouts, and while a scan runs the app logs every 5 minutes how long it has been going and how much CPU it used.
  * The scan dialog remembers the last speed / port counts / `-sV` choice per subnet in the browser (localStorage), so a repeated full scan does not have to be re-entered.
  * Click the "Last scan" text in the toolbar to see what nmap was actually told to do: the exact command line, the requested port counts, hosts up, the number of port probes, the runtime and nmap's exit code. A failed scan is reported in a red bar with nmap's own error message.
  * Discovery (`-sn -PR`) plus `/proc/net/arp` needs only ARP, so it also finds devices that filter ICMP. Sleeping devices make a sweep take anywhere between ~4 and ~20 seconds.

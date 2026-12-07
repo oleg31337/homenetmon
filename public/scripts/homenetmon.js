@@ -352,7 +352,10 @@ function renderTopbar() {
         document.getElementById('scanBannerText').textContent =
             'Scanning ' + (info.scope === 'host' ? 'host ' : 'network ') + target +
             (info.type === 'discovery' ? ' (discovery)' : ' (port scan)') +
-            ' · ' + (info.hosts || 0) + (info.hosts === 1 ? ' host stored' : ' hosts stored') + queueInfo + ' · ' + secondsToHms(elapsed);
+            ' · ' + (info.hosts || 0) + (info.hosts === 1 ? ' host stored' : ' hosts stored') + queueInfo + ' · ' + secondsToHms(elapsed) +
+            (info.nmap && info.nmap.idle !== null && info.nmap.idle !== undefined && info.nmap.idle > 120
+                ? ' · no progress for ' + secondsToHms(info.nmap.idle)
+                : '');
     } else {
         banner.classList.add('hidden');
     }
@@ -1002,6 +1005,10 @@ function scanDetailsDialog() {
         '<span>Port probes</span><b>' + esc(probes ? probes.toLocaleString() + (hosts.up ? ' (' + ports + ' ports × ' + hosts.up + ' hosts)' : '') : '—') + '</b>' +
         '<span>Took</span><b>' + esc(elapsed !== null && elapsed !== undefined ? secondsToHms(elapsed) : (running ? 'running…' : '—')) + '</b>' +
         '<span>nmap exit</span><b>' + esc(exitcode === null || exitcode === undefined ? (running ? 'running…' : '—') : exitcode) + '</b>' +
+        '<span>Limits</span><b>' + esc((live.timeout ? live.timeout + 's max' : 'no time limit') +
+            ' · stop if silent ' + (live.idletimeout ? secondsToHms(live.idletimeout) : 'never')) + '</b>' +
+        (running && live.quiet !== null && live.quiet !== undefined ? '<span>Last output</span><b>' + esc(secondsToHms(live.quiet)) + ' ago' +
+            (live.idle !== null && live.idle !== undefined && live.quiet > live.idle + 5 ? ' (nmap still using cpu)' : '') + '</b>' : '') +
         '</div>' +
         (st.scan && st.scan.error ? '<div class="hint" style="color:#f87171;margin-top:12px"><i class="exclamation triangle icon"></i>' + esc(st.scan.error) + '</div>' : '') +
         '<label style="display:block;margin:14px 0 6px;color:#8ea3bd;font-size:12px">Command line passed to nmap' +
@@ -1041,6 +1048,13 @@ async function settingsDialog() {
         [5, 4, 3, 2, 1].map(function (p) { return '<option value="' + p + '">' + p + '</option>'; }).join('') +
         '</select></div>' +
         '<div class="field"><label>Monitor interval (seconds)</label><input type="number" id="setMonitor" min="0" max="3600" value="' + attr(s.monitorinterval || 30) + '"><div class="hint">0 disables the background sweep</div></div>' +
+        '</div>' +
+        '<h4 class="sect">Scan timeouts</h4>' +
+        '<div class="grid2">' +
+        '<div class="field"><label>Maximum scan time (seconds)</label><input type="number" id="setTimeout" min="0" max="604800" value="' +
+        attr(s.nmaptimeout || 0) + '"><div class="hint">0 means no limit: long scans run until nmap finishes.</div></div>' +
+        '<div class="field"><label>Stop nmap when silent for (seconds)</label><input type="number" id="setIdle" min="0" max="86400" value="' +
+        attr(s.nmapidle === 0 ? 0 : (s.nmapidle || 900)) + '"><div class="hint">Only kills a scan that produces no output at all.</div></div>' +
         '</div>' +
         '<h4 class="sect">Hosts</h4>' +
         '<div class="grid2">' +
@@ -1091,7 +1105,9 @@ async function saveSettings() {
         servicedetect: document.getElementById('setService').checked,
         ipv6enable: document.getElementById('setIpv6').checked,
         cronexpr: document.getElementById('setCron').value,
-        cronenable: document.getElementById('setCronEnable').checked
+        cronenable: document.getElementById('setCronEnable').checked,
+        nmaptimeout: document.getElementById('setTimeout').value,
+        nmapidle: document.getElementById('setIdle').value
     };
     if (S.firstRun) body.firstrun = 'on';
     try {

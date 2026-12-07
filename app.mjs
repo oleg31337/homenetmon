@@ -247,6 +247,11 @@ app.get('/api/status', async (req, res) => {
       hosts_up: (laststats.hosts && laststats.hosts.up) || null,
       hosts_total: (laststats.hosts && laststats.hosts.total) || null,
       elapsed: laststats.runstats ? laststats.runstats.elapsed : null,
+      idle: netscan.runningSince ? Math.round((Date.now() - (netscan.lastActivity || netscan.runningSince)) / 1000) : null,
+      quiet: netscan.runningSince ? Math.round((Date.now() - (netscan.lastOutput || netscan.runningSince)) / 1000) : null,
+      running: netscan.runningSince ? Math.round((Date.now() - netscan.runningSince) / 1000) : null,
+      timeout: parseInt(options.get('NMAP_TIMEOUT'), 10) || 0,
+      idletimeout: parseInt(options.get('NMAP_IDLE_TIMEOUT'), 10) || 0,
       probes: (parseInt(lastparams.ports, 10) || 0) + (parseInt(lastparams.udpports, 10) || 0) > 0 && laststats.hosts && laststats.hosts.up
         ? ((parseInt(lastparams.ports, 10) || 0) + (parseInt(lastparams.udpports, 10) || 0)) * parseInt(laststats.hosts.up, 10)
         : null
@@ -547,6 +552,8 @@ app.get('/api/getsettings', async (req, res) => {
       servicedetect: options.get('SERVICE_DETECT'),
       ipv6enable: options.get('IPV6_ENABLE'),
       autoarchive: options.get('AUTO_ARCHIVE_DAYS'),
+      nmaptimeout: parseInt(options.get('NMAP_TIMEOUT'), 10) || 0,
+      nmapidle: parseInt(options.get('NMAP_IDLE_TIMEOUT'), 10) || 0,
       localsubnet: netscan.localsubnet,
       localprimaryip: netscan.localprimaryip,
       localprimarysubnet: netscan.localprimarysubnet,
@@ -586,6 +593,12 @@ app.post('/api/savesettings', async (req, res) => { // Save settings endpoint
     if (!Number.isFinite(monitor) || monitor < 0 || monitor > 3600) throw new Error('Invalid refresh interval');
     const archiveDays = parseInt(body.autoarchive, 10);
     if (!Number.isFinite(archiveDays) || archiveDays < 0 || archiveDays > 3650) throw new Error('Invalid archive period');
+    // scan timeouts: 0 = unlimited. Only the idle watchdog is on by default,
+    // legitimate multi-hour scans must not be cut short.
+    const nmapTimeout = typeof body.nmaptimeout === 'undefined' ? (parseInt(options.get('NMAP_TIMEOUT'), 10) || 0) : parseInt(body.nmaptimeout, 10);
+    if (!Number.isFinite(nmapTimeout) || nmapTimeout < 0 || nmapTimeout > 604800) throw new Error('Invalid maximum scan time');
+    const nmapIdle = typeof body.nmapidle === 'undefined' ? (parseInt(options.get('NMAP_IDLE_TIMEOUT'), 10) || 0) : parseInt(body.nmapidle, 10);
+    if (!Number.isFinite(nmapIdle) || nmapIdle < 0 || nmapIdle > 86400) throw new Error('Invalid hang timeout');
     const cronexpr = asString(body.cronexpr);
     try { new cron.CronTime(cronexpr); } catch (error) { throw new Error('Invalid cron expression'); }
 
@@ -599,6 +612,8 @@ app.post('/api/savesettings', async (req, res) => { // Save settings endpoint
       NMAP_UDP_PORTS: udpports,
       NMAP_CRON: cronexpr,
       NMAP_CRON_ENABLE: cronenable,
+      NMAP_TIMEOUT: nmapTimeout,
+      NMAP_IDLE_TIMEOUT: nmapIdle,
       MONITOR_INTERVAL: monitor,
       SERVICE_DETECT: servicedetect,
       IPV6_ENABLE: ipv6enable,

@@ -36,7 +36,9 @@ class appOptions {
         NMAP_SPEED: 5, // maximum speed by default
         NMAP_PORTS: 1000, // scan only 1000 popular TCP ports by default
         NMAP_UDP_PORTS: 20, // UDP scanning is very slow, so only the 20 most common UDP ports
-        NMAP_TIMEOUT: 3600, // kill a single nmap run after this many seconds
+        NMAP_TIMEOUT: 0, // hard wall clock limit per nmap run, seconds. 0 = no limit, let it finish
+        NMAP_IDLE_TIMEOUT: 900, // kill nmap only when it stops producing output for this many seconds
+        MIGRATION_SCAN_TIMEOUT: 1, // marks the inactivity-watchdog migration as done
         NMAP_CMD_SCAN: "/usr/bin/nmap --privileged -oX - -sS -sU --max-retries 5 --script nbstat --system-dns",
         NMAP_CMD_SWEEP: "/usr/bin/nmap --privileged -oX - -sn -PR --max-retries 2 --script nbstat --system-dns",
         NPING_CMD: "/usr/bin/nping --privileged --arp -c10 --rate=100",
@@ -155,6 +157,21 @@ class appOptions {
     // sweep command with the new ARP based one, and fill in new options.
     #migrate() {
         let changed = false;
+        // 2.2.3: the old fixed one-hour cap killed legitimate long scans. Scans now
+        // run until nmap finishes; only a silent nmap is stopped. This has to run
+        // BEFORE the defaults are filled in, otherwise NMAP_IDLE_TIMEOUT already
+        // exists and the old cap looks deliberate.
+        if (!this.#options.MIGRATION_SCAN_TIMEOUT) {
+            if (String(this.#options.NMAP_TIMEOUT) === '3600') {
+                logger.log('AppOptions: replacing the 1 hour scan cap with an inactivity watchdog (NMAP_TIMEOUT=0, NMAP_IDLE_TIMEOUT=900)');
+                this.#options.NMAP_TIMEOUT = 0;
+            }
+            if (typeof (this.#options.NMAP_IDLE_TIMEOUT) === 'undefined') {
+                this.#options.NMAP_IDLE_TIMEOUT = this.#defaults.NMAP_IDLE_TIMEOUT;
+            }
+            this.#options.MIGRATION_SCAN_TIMEOUT = 1;
+            changed = true;
+        }
         for (const key of Object.keys(this.#defaults)) {
             if (typeof (this.#options[key]) === 'undefined') {
                 this.#options[key] = this.#defaults[key];

@@ -1,7 +1,7 @@
 {
   "name": "homenetmon",
   "description": "Home network monitor",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "main": "app.mjs",
   "bin": "app.mjs",
   "type": "module",

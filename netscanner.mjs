@@ -48,6 +48,9 @@ class netScanner {
     lastcommand = '';
     lastparams = null;
     lastrun = { command: '', role: '', code: null, stderr: '', started: 0, finished: 0 };
+    runningSince = 0; // when the current nmap run started
+    lastOutput = 0; // last time nmap produced any output
+    lastActivity = 0; // last time nmap was seen making progress (output or CPU)
     localip = [];
     localmac = [];
     localsubnet = [];
@@ -288,21 +291,97 @@ class netScanner {
             let stderr = '';
             let finished = false;
             let streaming = Promise.resolve();
+            const startedAt = Date.now();
+            // A scan of a /24 with 65535 ports legitimately runs for hours, so a
+            // wall clock limit is wrong by default (NMAP_TIMEOUT=0 disables it).
+            // What is actually wrong is an nmap that stops talking: kill it only
+            // when it produced no output at all for NMAP_IDLE_TIMEOUT seconds.
+            const maxMs = Math.max(0, parseInt(options.get('NMAP_TIMEOUT'), 10) || 0) * 1000;
+            const idleMs = Math.max(0, parseInt(options.get('NMAP_IDLE_TIMEOUT'), 10) || 0) * 1000;
+            let lastOutput = Date.now();
+            let lastActivity = lastOutput;
+            const timers = { max: null, idle: null, probe: null };
+            this.runningSince = startedAt;
+            this.lastOutput = lastOutput;
+            this.lastActivity = lastActivity;
+
+            // nmap can be completely silent for minutes on a big scan (it only
+            // writes a <host> when a host finishes) while still working hard, so
+            // "no output" alone is not enough to call it hung. Also watch the
+            // process CPU time: a stuck nmap burns none.
+            const cpuTicks = () => {
+                try {
+                    const stat = fs.readFileSync('/proc/' + child.pid + '/stat', 'utf8');
+                    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+                    return (parseInt(rest[11], 10) || 0) + (parseInt(rest[12], 10) || 0);
+                } catch { return null; }
+            };
+            let lastCpu = cpuTicks();
+
+            const stopTimers = () => {
+                clearTimeout(timers.max);
+                clearTimeout(timers.idle);
+                clearInterval(timers.probe);
+            };
             const done = (fn, value) => {
                 if (finished) return;
                 finished = true;
-                clearTimeout(timeout);
+                stopTimers();
                 fn(value);
             };
-
-            const timeoutMs = (parseInt(options.get('NMAP_TIMEOUT'), 10) || 3600) * 1000;
-            const timeout = setTimeout(() => {
-                logger.error('nmapRun: nmap execution timed out');
+            const killWith = (message, logline) => {
+                logger.error(logline);
                 try { child.kill('SIGKILL'); } catch { /* ignore */ }
-                done(reject, new Error('nmap execution timed out'));
-            }, timeoutMs);
+                done(reject, new Error(message));
+            };
+            const checkIdle = () => {
+                const now = Date.now();
+                const cpu = cpuTicks();
+                if (cpu !== null) {
+                    if (lastCpu !== null && cpu > lastCpu) lastActivity = now; // still working
+                    lastCpu = cpu;
+                }
+                this.lastActivity = lastActivity;
+                if (now - lastActivity > idleMs) {
+                    killWith(
+                        'nmap made no progress for ' + Math.round(idleMs / 1000) + ' seconds (no output, no CPU) and was stopped',
+                        'nmapRun: nmap idle for ' + Math.round(idleMs / 1000) + 's with no output and no CPU time, assuming it is stuck'
+                    );
+                }
+            };
+            const touch = () => {
+                lastOutput = Date.now();
+                lastActivity = lastOutput;
+                this.lastOutput = lastOutput;
+                this.lastActivity = lastActivity;
+            };
+            if (maxMs) {
+                timers.max = setTimeout(() => {
+                    killWith(
+                        'nmap exceeded the ' + Math.round(maxMs / 1000) + ' second limit (NMAP_TIMEOUT)',
+                        'nmapRun: nmap execution timed out after ' + Math.round(maxMs / 1000) + 's'
+                    );
+                }, maxMs);
+            }
+            if (idleMs) {
+                // check often enough to notice a hang, rarely enough to be free
+                const every = Math.max(5000, Math.min(60000, Math.floor(idleMs / 4) || 60000));
+                timers.idle = setInterval(checkIdle, every);
+            }
+            // nmap can run for hours: log now and then so it is obvious that the
+            // scan is alive and not stuck, and notice a vanished process.
+            timers.probe = setInterval(() => {
+                try { process.kill(child.pid, 0); } catch {
+                    killWith('nmap process disappeared', 'nmapRun: nmap process disappeared');
+                    return;
+                }
+                logger.log('nmapRun: still scanning, ' + Math.round((Date.now() - startedAt) / 1000) +
+                    's elapsed, last output ' + Math.round((Date.now() - lastOutput) / 1000) +
+                    's ago, cpu ' + (cpuTicks() || 0) + ' ticks');
+            }, 300000);
 
             child.stdout.on('data', (data) => {
+                touch();
                 const text = data.toString();
                 stdout += text;
                 if (!onHost) {
@@ -330,6 +409,7 @@ class netScanner {
             });
 
             child.stderr.on('data', (data) => {
+                touch();
                 stderr += data;
                 run.stderr = stderr.slice(-800);
                 logger.debug('nmap: ' + data.toString().trim());

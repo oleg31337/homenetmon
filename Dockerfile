@@ -1,5 +1,5 @@
 FROM node:24-alpine
-LABEL version="2.2.2"
+LABEL version="2.2.3"
 WORKDIR /app
 
 # nmap plus the network tools the app shells out to. libcap/su-exec let the app

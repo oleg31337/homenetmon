@@ -12,7 +12,7 @@ Full stack Node.js/JavaScript application that scans your local network using nm
  * Online/offline state, latency, first seen and last seen for every device
  * Change history per host (IP address and port set over time)
  * Wake-on-LAN for any known device
- * Bulk actions: scan, tag, archive, wake or delete several hosts at once
+ * Bulk actions: scan, tag, archive, wake or delete several hosts at once, with a header select-all checkbox
  * Optional notifications on new device / host down / host up / new open ports (webhook, Zabbix trapper, e-mail)
  * Optional single-password login, configured from `.env`
  * Automatic archiving of stale hosts
@@ -145,6 +145,8 @@ volumes:
 ```
 
 ## Scanning notes
+ * Select-all (header checkbox or the "Select all" button in the selection bar) plus Delete empties the database; the confirmation offers to start a fresh discovery scan immediately, so a clean rebuild is one click, and it asks before deleting anything.
+ * A fast discovery sweep never removes hosts and never clears recorded ports: it only writes the fields it actually saw.
  * The scan dialog remembers the last speed / port counts / `-sV` choice per subnet in the browser (localStorage), so a repeated full scan does not have to be re-entered.
  * Click the "Last scan" text in the toolbar to see what nmap was actually told to do: the exact command line, the requested port counts, hosts up, the number of port probes, the runtime and nmap's exit code. A failed scan is reported in a red bar with nmap's own error message.
  * Discovery (`-sn -PR`) plus `/proc/net/arp` needs only ARP, so it also finds devices that filter ICMP. Sleeping devices make a sweep take anywhere between ~4 and ~20 seconds.

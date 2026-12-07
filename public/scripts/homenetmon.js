@@ -394,7 +394,12 @@ function renderBulkBar() {
     S.selected.forEach(function (mac) { if (!S.hosts[mac]) S.selected.delete(mac); });
     if (S.selected.size === 0) { bar.classList.add('hidden'); return; }
     bar.classList.remove('hidden');
-    document.getElementById('bulkCount').textContent = S.selected.size + ' selected';
+    var total = Object.keys(S.hosts).length;
+    var count = document.getElementById('bulkCount');
+    count.textContent = S.selected.size + ' of ' + total + ' selected';
+    var all = document.getElementById('bulkSelectAll');
+    if (all) all.style.display = (S.selected.size >= total) ? 'none' : '';
+    syncSelectAll();
 }
 
 function renderTable() {
@@ -431,6 +436,12 @@ function renderTable() {
     var html = '<table class="hosts"><thead><tr>';
     cols.forEach(function (col) {
         var sorted = col.key && S.sort.key === col.key;
+        if (col.cls === 'nosort col-check') {
+            // select-all: ticks every host currently listed (filter applied)
+            html += '<th class="' + col.cls + '"><input type="checkbox" data-action="select-all" ' +
+                'aria-label="Select all hosts" title="Select all hosts shown"></th>';
+            return;
+        }
         html += '<th class="' + col.cls + (sorted ? ' sorted' : '') + '"' +
             (col.key ? ' data-action="sort" data-key="' + col.key + '"' : '') + '>' +
             esc(col.label) +
@@ -441,6 +452,23 @@ function renderTable() {
     list.forEach(function (host) { html += rowHtml(host); });
     html += '</tbody></table>';
     wrap.innerHTML = html;
+    syncSelectAll(list);
+}
+
+/* Keep the header checkbox in step with the current selection. */
+function syncSelectAll(list) {
+    var box = document.querySelector('th.col-check input[data-action="select-all"]');
+    if (!box) return;
+    var hosts = list || visibleHosts();
+    var picked = hosts.filter(function (h) { return S.selected.has(h.mac); }).length;
+    box.checked = hosts.length > 0 && picked === hosts.length;
+    box.indeterminate = picked > 0 && picked < hosts.length;
+    box.disabled = hosts.length === 0;
+    var total = Object.keys(S.hosts).length;
+    box.title = picked === hosts.length && hosts.length > 0
+        ? 'Deselect all'
+        : 'Select all ' + hosts.length + ' host' + (hosts.length === 1 ? '' : 's') + ' shown' +
+          (hosts.length < total ? ' (' + total + ' in total)' : '');
 }
 
 function rowHtml(host) {
@@ -758,6 +786,11 @@ async function bulkAction(action) {
     if (macs.length === 0) return;
     try {
         if (action === 'clear') { S.selected.clear(); render(); return; }
+        if (action === 'all') { // every host in the database, including filtered-out ones
+            Object.keys(S.hosts).forEach(function (m) { S.selected.add(m); });
+            render();
+            return;
+        }
         if (action === 'scan') {
             var data = await post('/api/bulkscan', { macs: macs });
             if (data.err) { toast(data.err, 'error'); return; }
@@ -791,21 +824,50 @@ async function bulkAction(action) {
             await loadHosts();
             return;
         }
-        if (action === 'delete') {
-            confirmModal('Delete hosts', 'Delete ' + macs.length + ' host(s)?', async function () {
-                var del = await post('/api/bulkdelete', { macs: macs });
-                if (del.err) { toast(del.err, 'error'); return; }
-                macs.forEach(function (m) { delete S.hosts[m]; });
-                S.selected.clear();
-                if (macs.indexOf(S.drawerMac) >= 0) closeDrawer();
-                render();
-                toast(del.msg, 'success');
-            });
-            return;
-        }
+        if (action === 'delete') { deleteConfirm(macs); return; }
     } catch (error) {
         toast(['Action failed', error.message || ''], 'error');
     }
+}
+
+/* Delete one or many hosts. Deleting *everything* gets a louder warning and
+ * offers to start a fresh discovery sweep afterwards. */
+function deleteConfirm(macs) {
+    var total = Object.keys(S.hosts).length;
+    var everything = macs.length >= total;
+    var rescanWanted = everything;
+    var body = '<p style="line-height:1.55;margin:4px 0 12px">Delete <b>' + macs.length +
+        (macs.length === 1 ? ' host' : ' hosts') + '</b> from the database?' +
+        (everything
+            ? '<br><span style="color:#f87171">This is every host: names, tags, notes, port history and all recorded ports are removed. Devices come back on the next scan.</span>'
+            : '<br><span style="color:#8695ab">The device comes back on the next scan if it is still online.</span>') +
+        '</p>' +
+        (everything ? '<div class="checkrow"><input type="checkbox" id="delRescan" checked>' +
+            '<label for="delRescan">Start a quick discovery scan afterwards</label></div>' +
+            '<div class="hint">Removes the whole database and rebuilds it from what answers on the network now.</div>' : '') +
+        '<p style="color:#8695ab;margin:10px 0 0">This cannot be undone.</p>';
+    openModal('<div class="modal-head"><i class="exclamation triangle icon" style="color:' +
+        (everything ? '#f87171' : '#f59e0b') + '"></i>' +
+        (everything ? 'Delete all hosts' : 'Delete hosts') + '</div>' +
+        '<div class="modal-body">' + body + '</div>' +
+        '<div class="modal-actions"><button class="btn" data-action="modal-close">Cancel</button>' +
+        '<button class="btn danger" data-action="modal-confirm"><i class="trash alternate icon"></i>Delete ' +
+        esc(macs.length) + '</button></div>', 'small');
+    var rescanBox = document.getElementById('delRescan');
+    if (rescanBox) rescanBox.addEventListener('change', function () { rescanWanted = this.checked; });
+    window.__hnmConfirm = async function () {
+        var del = await post('/api/bulkdelete', { macs: macs });
+        if (del.err) { toast(del.err, 'error'); return; }
+        macs.forEach(function (m) { delete S.hosts[m]; });
+        S.selected.clear();
+        if (macs.indexOf(S.drawerMac) >= 0) closeDrawer();
+        await loadHosts();
+        toast(del.msg, 'success');
+        if (rescanWanted) {
+            var started = await runScan('subnet', 'discovery', { ports: 0 });
+            if (started) toast(['Fresh scan started', 'Hosts will appear as they are found'], 'success');
+        }
+    };
 }
 
 /* ------------------------------------------------------------------ modals */
@@ -1301,6 +1363,14 @@ document.addEventListener('change', function (event) {
     if (event.target.classList.contains('nameinput')) saveName(event.target);
     // checkbox selection is driven by change so programmatic and keyboard
     // interaction works the same as a mouse click
+    if (event.target.matches && event.target.matches('input[data-action="select-all"]')) {
+        var pick = event.target.checked;
+        visibleHosts().forEach(function (h) {
+            if (pick) S.selected.add(h.mac); else S.selected.delete(h.mac);
+        });
+        render();
+        return;
+    }
     if (event.target.matches && event.target.matches('input[data-action="select"]')) {
         var tr = event.target.closest('tr[data-mac]');
         var macAddr = tr ? tr.dataset.mac : '';
